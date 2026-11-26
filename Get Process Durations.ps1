@@ -47,7 +47,34 @@
 
     23/02/21    GRL   Moved win32_systemaccount query to be run only if the hashtable is required
 
-    13/08/21    GRL   Added -allTerminations
+    13/08/21    GRL   Added -allTerminations to try and find process termination events outside of the chosen time window
+
+    07/10/24    GRL   Added code to limit number of retries to get remote system accounts as very slow if fails and keeps repeating
+
+    13/11/2026  GRL   Added nulls for empty fields when no end event
+
+    25/11/2026  GRL   Added -treeView to show an indented process tree with a timeline block per process, and -timelineWidth
+
+    26/11/2026  GRL   Added -treeWindow to show a Process Monitor style WPF window with an expandable tree, aligned columns and a graphical timeline bar
+    26/11/2026  GRL   Double clicking a process in the -treeWindow tree shows a dialog with all of that process's information, including its command line
+    26/11/2026  GRL   Added a Copy JSON button to the process details dialog to copy all properties to the clipboard as JSON
+    26/11/2026  GRL   -treeWindow timeline column now resizes with the window (bars redrawn proportionally from the live column width)
+    26/11/2026  GRL   Added a Copy selected as JSON button on the main -treeWindow that copies the selected process's full detail set, not just the on-screen columns
+    26/11/2026  GRL   Ctrl+C on the main -treeWindow copies the selected process's full details as JSON, the same as the Copy button
+    26/11/2026  GRL   Added a right click context menu on the main -treeWindow tree with Details (as double click) and Copy as JSON (as Ctrl+C) options
+    26/11/2026  GRL   Added per column filter boxes to the main -treeWindow that filter the tree to matching processes (and the ancestors of matches), with a Clear filters button
+    26/11/2026  GRL   -treeWindow column filters are now treated as case-insensitive regular expressions; an invalid expression is tinted and ignored
+    26/11/2026  GRL   Right clicking the parent process name or parent process id in the -treeWindow details dialog checks whether that parent process is still running and, if so, shows its live details (service name if a service, start time, owner, command line, etc.)
+    26/11/2026  GRL   Right clicking the process name or parent process name in the -treeWindow details dialog offers Show in Explorer to locate the executable
+    26/11/2026  GRL   Added the executable's file version and product version to the process details (Exe File Version / Exe Product Version), and File version / Product version to the live still-running lookup
+    26/11/2026  GRL   Added a Dark mode toggle to the -treeWindow (main window and details dialog); the theme switches live and details dialogs follow the current state
+    26/11/2026  GRL   Added a Buy Me A Coffee button to the -treeWindow main window
+    26/11/2026  GRL   -treeWindow details dialog now sizes its height to the number of detail rows (capped to the screen) so all details fit without scrolling / resizing
+    26/11/2026  GRL   -treeWindow dark mode choice is persisted to HKCU\Software\guyleech\process durations and restored on next launch
+    26/11/2026  GRL   Added a Save all button to the -treeWindow that saves the whole tree, relationships and all details to a JSON file, and -loadFile to reload such a file and reproduce the same window including the details pane
+    26/11/2026  GRL   -treeWindow details dialog can now search the event log for a process-exit (4689) event: for a parent that is no longer running, and for the process itself when it exited outside the queried time window
+    26/11/2026  GRL   -treeWindow process exit search now falls back to a live check: if no exit event is found but the same process (pid, command line, parent) is still running, its live details are shown
+    26/11/2026  GRL   Running the script with no parameters now shows a WPF options window (time range, output mode, filters, switches, load a saved JSON) and re-runs the script with the chosen options; includes a Buy Me A Coffee button
 #>
 
 <#
@@ -139,6 +166,22 @@ Write the results to the specified csv file
 
 Output the results to the pipeline rather than a grid view
 
+.PARAMETER treeView
+
+Render the results to the console as an indented process tree, like the process tree in Process Monitor, with child processes nested under their parent and a timeline column showing a block for when each process started and finished relative to the start and end of the queried time period. Processes are shown in start time ascending order with later children nested under their parent.
+
+.PARAMETER timelineWidth
+
+The width, in characters, of the timeline block column drawn by -treeView. Defaults to 40.
+
+.PARAMETER treeWindow
+
+Show the results in a WPF window like the process tree in Process Monitor - an expandable, indented process tree in the first column with separate, aligned columns for pid, user, start, end, duration and exit code, plus a graphical timeline column showing a coloured bar for when each process ran relative to the start and end of the queried time period. Double click a process to open a dialog listing all of the information held for it, including its command line, with a button to copy it all to the clipboard as JSON. In that dialog, right click the process name or parent process name for Show in Explorer, or right click the parent process name or parent process id to check whether that parent is still running and, if so, show its live details (including the service name if it is a service, its start time, owner and command line); if the parent is no longer running you are offered a search of the event log for its process-exit (4689) event at or after this process's start time, matching the parent pid and exe. Right click the process name for Find process exit in event log, which looks up this process's own termination event (by pid and exe) - useful when it exited outside the time window the script queried; if no exit event is found but a process with the same pid, command line and parent is still running, its live details are shown instead. Right click a process for a menu with Details (the same as double clicking) and Copy as JSON (the same as Ctrl+C) options. A row of per column filter boxes above the tree narrows it to the processes whose columns match the regular expression typed into each box (case-insensitive), keeping the ancestors of matches so the tree stays intact. A box with an invalid regular expression is tinted and ignored. A Dark mode check box switches the window (and any open details dialog) between light and dark; the choice is remembered in the registry. The Save all button writes the whole tree and every detail to a JSON file that can be reloaded later with -loadFile.
+
+.PARAMETER loadFile
+
+Reload a tree previously written by the Save all button in the -treeWindow window and show it again in the same WPF window, reproducing the tree, the parent/child relationships, the timeline bars and the per-process details exactly as they were saved. No event logs are queried and no other collection parameters are needed - the window is built entirely from the file.
+
 .PARAMETER excludeSystem
 
 Do not include processes run by the system account
@@ -146,6 +189,10 @@ Do not include processes run by the system account
 .PARAMETER duration
 
 Show events logged from the start specified via -start for the specified period where 's' is seconds, 'm' is minutes, 'h' is hours, 'd' is days, 'w' is weeks and 'y' is years so 2m will retrieve events for 2 minutes from the given start time
+
+.PARAMETER systemAccountRetries
+
+The number of times retrieval of system accounts will be attempted
 
 .PARAMETER noFileInfo
 
@@ -211,7 +258,21 @@ Show all interactive logon sessions from LSASS since last boot
 
 Find all process creations on computers xa1 and xa2 since 0800 today and produce a grid view summarising per unique executable
 
+.EXAMPLE
+
+& '.\Get Process Durations.ps1' -start "08:00" -duration 10m -treeView
+
+Find all process creations in the 10 minutes from 0800 today and display them in the console as an indented process tree with a timeline block for each process showing when it ran within that 10 minute window
+
+.EXAMPLE
+
+& '.\Get Process Durations.ps1' -start "08:00" -duration 10m -treeWindow
+
+As above but show the results in a Process Monitor style WPF window with an expandable process tree, aligned columns for start, end, duration etc. and a graphical timeline bar per process
+
 .NOTES
+
+Run with no parameters to get a graphical options window where the time range (all / since boot / last x / between two date-times / load a saved JSON file), the output (tree window, console tree, summary or grid), filters and switches can be chosen; the script is then re-run with those options.
 
 Must have process creation and process termination auditing enabled although this script can enable/disable if required
 
@@ -221,6 +282,8 @@ Enable/Disable of auditing will not work in non-English locales
 
 When run for multiple computers, the file information is only taken from the first instance of that executable encountered so not compared across computers
 #>
+
+## TODO get services info
 
 [CmdletBinding()]
 
@@ -244,6 +307,7 @@ Param
     [string[]]$parents ,
     [string[]]$notParents ,
     [string[]]$computers = @( $env:COMPUTERNAME ) ,
+    [int]$systemAccountRetries = 3 ,
     [switch]$elevated ,
     [switch]$notSigned ,
     [switch]$logonTimes ,
@@ -256,9 +320,13 @@ Param
     [switch]$summary ,
     [string]$outputFile ,
     [switch]$nogridview ,
+    [switch]$treeView ,
+    [switch]$treeWindow ,
+    [string]$loadFile ,
+    [int]$timelineWidth = 40 ,
     [switch]$noFileInfo ,
     [switch]$excludeSystem ,
-    [switch]$allTerminations 
+    [switch]$allTerminations
 )
 
 [string[]]$startPropertiesMap = @(
@@ -359,35 +427,6 @@ $LSADefinitions = @'
     }
 '@
 
-<#
-Function Load-GUI( $inputXml )
-{
-    $form = $NULL
-    [xml]$XAML =  $inputXML -replace 'mc:Ignorable="d"' , '' -replace 'x:N' ,'N'  -replace '^<Win.*' , '<Window'
-    $reader = New-Object Xml.XmlNodeReader $xaml
-
-    try
-    {
-        $form = [Windows.Markup.XamlReader]::Load( $reader )
-    }
-    catch
-    {
-        Write-Error -Message "Unable to load Windows.Markup.XamlReader. Double-check syntax and ensure .NET is installed.`n$_"
-        return $null
-    }
- 
-    if( $form )
-    {
-        $xaml.SelectNodes('//*[@Name]') | ForEach-Object `
-        {
-            Set-Variable -Name "WPF$($_.Name)" -Value $Form.FindName($_.Name) -Scope Global
-        }
-    }
-
-    return $form
-}
-#>
-
 Function Get-FileInfo
 {
     Param
@@ -480,8 +519,10 @@ Function Get-FileInfo
         $started.Value += @{
             'Exe Signed' = $exeProperties.Signed
             'Exe Created' = $exeProperties.CreationTime
-            'Exe Modified' = $exeProperties.LastWriteTime 
+            'Exe Modified' = $exeProperties.LastWriteTime
             'Exe Company' = $exeProperties.VersionInfo|Select-Object -ExpandProperty CompanyName -ErrorAction SilentlyContinue
+            'Exe File Version' = $exeProperties.VersionInfo|Select-Object -ExpandProperty FileVersion -ErrorAction SilentlyContinue
+            'Exe Product Version' = $exeProperties.VersionInfo|Select-Object -ExpandProperty ProductVersion -ErrorAction SilentlyContinue
             'Exe Vendor' = $exeProperties.Vendor
             'Exe File Owner' = $exeProperties.Owner }
 
@@ -510,6 +551,1614 @@ Function Get-AuditSetting
     else
     {
         Write-Warning "Unable to determine audit setting"
+    }
+}
+
+Function Show-ProcessTree
+{
+    <#
+        Render the process objects to the console as an indented tree, child processes nested under their
+        parent (the process whose own pid matches the child's parent pid and which was alive when the child
+        started), each with a timeline block showing when it ran relative to the whole queried period.
+    #>
+    [CmdletBinding()]
+    Param
+    (
+        [Parameter(Mandatory=$true)]
+        [AllowEmptyCollection()]
+        [array]$Processes ,
+        [datetime]$PeriodStart ,
+        [datetime]$PeriodEnd ,
+        [int]$TimelineWidth = 40
+    )
+
+    if( ! $Processes -or ! $Processes.Count )
+    {
+        return
+    }
+
+    [double]$totalSeconds = ( $PeriodEnd - $PeriodStart ).TotalSeconds
+    if( $totalSeconds -le 0 )
+    {
+        $totalSeconds = 1
+    }
+
+    ## Give every process a stable id so we can key parent -> children without relying on object identity
+    [int]$nextId = 0
+    ForEach( $proc in $Processes )
+    {
+        Add-Member -InputObject $proc -MemberType NoteProperty -Name '_TreeId' -Value ($nextId++) -Force
+    }
+
+    ## Index processes by their own pid - a pid can be reused in the window so keep a list per pid
+    [hashtable]$byPid = @{}
+    ForEach( $proc in $Processes )
+    {
+        if( $null -ne $proc.NewProcessId )
+        {
+            [int]$ownPid = $proc.NewProcessId
+            $list = $byPid[ $ownPid ]
+            if( ! $list )
+            {
+                $list = [System.Collections.Generic.List[object]]::new()
+                $byPid[ $ownPid ] = $list
+            }
+            $list.Add( $proc )
+        }
+    }
+
+    ## Work out each process's parent instance and build the child lists
+    [hashtable]$childrenOf = @{}
+    $roots = [System.Collections.Generic.List[object]]::new()
+
+    ForEach( $proc in $Processes )
+    {
+        $parent = $null
+        if( $null -ne $proc.ProcessId -and $null -ne $proc.Start -and ( $candidates = $byPid[ ([int]$proc.ProcessId) ] ) )
+        {
+            ForEach( $candidate in $candidates )
+            {
+                ## parent must have started no later than the child and (if it ended) still have been alive when the child started
+                if( $candidate._TreeId -ne $proc._TreeId -and $null -ne $candidate.Start -and $candidate.Start -le $proc.Start -and ( $null -eq $candidate.End -or $candidate.End -ge $proc.Start ) )
+                {
+                    if( ! $parent -or $candidate.Start -gt $parent.Start )
+                    {
+                        $parent = $candidate ## closest preceding instance of that pid
+                    }
+                }
+            }
+        }
+        if( $parent )
+        {
+            $kids = $childrenOf[ $parent._TreeId ]
+            if( ! $kids )
+            {
+                $kids = [System.Collections.Generic.List[object]]::new()
+                $childrenOf[ $parent._TreeId ] = $kids
+            }
+            $kids.Add( $proc )
+        }
+        else
+        {
+            $roots.Add( $proc )
+        }
+    }
+
+    ## Sort helper - by start ascending, processes with no start (termination only) last
+    [scriptblock]$startKey = { if( $null -ne $_.Start ) { $_.Start } else { [datetime]::MaxValue } }
+
+    ## Build the timeline block for one process
+    Function Get-TimelineBar
+    {
+        Param( $Process )
+
+        $barStart = $Process.Start
+        $barEnd   = if( $null -ne $Process.End ) { $Process.End } else { $PeriodEnd } ## still running / unknown end -> run to end of period
+        if( $null -eq $barStart ) ## only an end event was seen
+        {
+            $barStart = $barEnd
+        }
+
+        [int]$startOffset = [math]::Floor( ( ( $barStart - $PeriodStart ).TotalSeconds / $totalSeconds ) * $TimelineWidth )
+        [int]$endOffset   = [math]::Ceiling( ( ( $barEnd   - $PeriodStart ).TotalSeconds / $totalSeconds ) * $TimelineWidth )
+        $startOffset = [math]::Max( 0 , [math]::Min( $TimelineWidth , $startOffset ) )
+        $endOffset   = [math]::Max( 0 , [math]::Min( $TimelineWidth , $endOffset ) )
+        if( $endOffset -le $startOffset ) ## always show at least one filled cell
+        {
+            if( $startOffset -ge $TimelineWidth )
+            {
+                $startOffset = $TimelineWidth - 1
+            }
+            $endOffset = $startOffset + 1
+        }
+
+        ( [string]([char]0x00B7) * $startOffset ) + ( [string]([char]0x2588) * ( $endOffset - $startOffset ) ) + ( [string]([char]0x00B7) * ( $TimelineWidth - $endOffset ) )
+    }
+
+    ## Choose a colour for the bar from the process outcome
+    Function Get-BarColour
+    {
+        Param( $Process )
+
+        if( $Process.PSObject.Properties[ 'Crashed' ] -and $Process.Crashed -eq 'Yes' )
+        {
+            'Red'
+        }
+        elseif( $null -eq $Process.Start ) ## only ever saw it exit
+        {
+            'DarkGray'
+        }
+        elseif( $null -eq $Process.End ) ## still running / no exit seen
+        {
+            'Green'
+        }
+        else
+        {
+            'Cyan'
+        }
+    }
+
+    ## Recursively write a node and its children
+    Function Write-TreeNode
+    {
+        Param( $Node , [string]$Prefix , [bool]$IsLast , [bool]$IsRoot )
+
+        [string]$connector = ''
+        [string]$childPrefix = ''
+        if( $IsRoot )
+        {
+            $childPrefix = ''
+        }
+        else
+        {
+            $connector   = if( $IsLast ) { [char]0x2514 , [char]0x2500 , ' ' -join '' } else { [char]0x251C , [char]0x2500 , ' ' -join '' }
+            $childPrefix = $Prefix + $( if( $IsLast ) { '   ' } else { [char]0x2502 , '  ' -join '' } )
+        }
+
+        [string]$name = if( $Node.NewProcessName ) { Split-Path -Path $Node.NewProcessName -Leaf } else { '?' }
+        [string]$detail = '{0} ({1})' -f $name , $Node.NewProcessId
+        if( $Node.PSObject.Properties[ 'SubjectUserName' ] -and $Node.SubjectUserName )
+        {
+            $detail += '  {0}\{1}' -f $Node.SubjectDomainName , $Node.SubjectUserName
+        }
+        if( $null -ne $Node.Start )
+        {
+            $detail += '  start={0}' -f (Get-Date -Date $Node.Start -Format 'HH:mm:ss.fff')
+        }
+        if( $null -ne $Node.End )
+        {
+            $detail += '  end={0}' -f (Get-Date -Date $Node.End -Format 'HH:mm:ss.fff')
+        }
+        if( $null -ne $Node.Duration )
+        {
+            $detail += '  dur={0}s' -f ([math]::Round( [double]$Node.Duration , 1 ))
+        }
+        elseif( $null -ne $Node.Start -and $null -eq $Node.End )
+        {
+            $detail += '  (running)'
+        }
+        if( $Node.PSObject.Properties[ 'Exit Code' ] -and $null -ne $Node.'Exit Code' )
+        {
+            $detail += '  exit=0x{0:x}' -f ([int]$Node.'Exit Code')
+        }
+
+        Write-Host -NoNewline ( '{0} ' -f (Get-TimelineBar -Process $Node) ) -ForegroundColor (Get-BarColour -Process $Node)
+        Write-Host ( '{0}{1}{2}' -f $Prefix , $connector , $detail )
+
+        $kids = $childrenOf[ $Node._TreeId ]
+        if( $kids -and $kids.Count )
+        {
+            [array]$sortedKids = @( $kids | Sort-Object -Property @{ Expression = $startKey } )
+            For( [int]$i = 0 ; $i -lt $sortedKids.Count ; $i++ )
+            {
+                Write-TreeNode -Node $sortedKids[ $i ] -Prefix $childPrefix -IsLast ( $i -eq $sortedKids.Count - 1 ) -IsRoot $false
+            }
+        }
+    }
+
+    ## Header
+    [string]$scale = ( [string]([char]0x00B7) * $TimelineWidth )
+    Write-Host ''
+    Write-Host ( 'Timeline  {0}  ->  {1}' -f (Get-Date -Date $PeriodStart -Format G) , (Get-Date -Date $PeriodEnd -Format G) )
+    Write-Host ( '{0}  Process (pid)  user  times' -f $scale )
+    Write-Host ( '{0}' -f ( [string]([char]0x2500) * ( $TimelineWidth + 30 ) ) )
+
+    [array]$sortedRoots = @( $roots | Sort-Object -Property @{ Expression = $startKey } )
+    ForEach( $root in $sortedRoots )
+    {
+        Write-TreeNode -Node $root -Prefix '' -IsLast $true -IsRoot $true
+    }
+
+    ## Tidy up the helper property we added
+    ForEach( $proc in $Processes )
+    {
+        $proc.PSObject.Properties.Remove( '_TreeId' )
+    }
+}
+
+Function Get-TimelinePeriod
+{
+    ## Work out the start and end the timeline is drawn relative to: the queried window if we have it, else the span of the data (extended to now if anything is still running)
+    Param
+    (
+        [array]$Processes ,
+        [hashtable]$StartEventFilter
+    )
+
+    [array]$allStarts = @( $Processes | Where-Object { $null -ne $_.Start } | Select-Object -ExpandProperty Start | Sort-Object )
+    [array]$allEnds   = @( $Processes | Where-Object { $null -ne $_.End   } | Select-Object -ExpandProperty End   | Sort-Object )
+
+    [datetime]$periodStart = if( $StartEventFilter[ 'StartTime' ] ) { $StartEventFilter[ 'StartTime' ] } elseif( $allStarts.Count ) { $allStarts[ 0 ] } elseif( $allEnds.Count ) { $allEnds[ 0 ] } else { Get-Date }
+
+    if( $StartEventFilter[ 'EndTime' ] )
+    {
+        [datetime]$periodEnd = $StartEventFilter[ 'EndTime' ]
+    }
+    else
+    {
+        [datetime]$periodEnd = $periodStart
+        if( $allStarts.Count -and $allStarts[ -1 ] -gt $periodEnd ) { $periodEnd = $allStarts[ -1 ] }
+        if( $allEnds.Count   -and $allEnds[ -1 ]   -gt $periodEnd ) { $periodEnd = $allEnds[ -1 ] }
+        if( $Processes | Where-Object { $null -ne $_.Start -and $null -eq $_.End } | Select-Object -First 1 ) ## something still running -> extend to now
+        {
+            [datetime]$now = Get-Date
+            if( $now -gt $periodEnd ) { $periodEnd = $now }
+        }
+    }
+
+    [pscustomobject]@{ Start = $periodStart ; End = $periodEnd }
+}
+
+## Map a bar colour category (saved as a string so it survives a save/reload) to the actual timeline bar brush
+Function Get-BarBrush
+{
+    Param( [string]$barKind )
+
+    switch( $barKind )
+    {
+        'crashed'  { [System.Windows.Media.Brushes]::Firebrick }
+        'exitonly' { [System.Windows.Media.Brushes]::Gray }
+        'running'  { [System.Windows.Media.Brushes]::ForestGreen }
+        default    { [System.Windows.Media.Brushes]::SteelBlue }
+    }
+}
+
+## Rebuild the WPF tree nodes from a previously saved tree (see the Save all button). Mirrors the shape New-TreeNode
+## produces so the saved window - relationships, bars and the per-process details - is reproduced exactly on reload.
+Function Build-SavedTreeNodes
+{
+    Param( $savedNodes , [int]$Level = 0 )
+
+    [array]$result = @( ForEach( $saved in @( $savedNodes ) )
+    {
+        $childNodes = [System.Collections.Generic.List[object]]::new()
+        if( $saved.PSObject.Properties[ 'Children' ] -and $saved.Children )
+        {
+            ForEach( $child in @( Build-SavedTreeNodes -savedNodes $saved.Children -Level ( $Level + 1 ) ) )
+            {
+                $childNodes.Add( $child )
+            }
+        }
+
+        ## the details rows are stored verbatim; rebuild them as Property/Value objects the details grid binds to
+        [array]$details = @( ForEach( $row in @( $saved.Details ) )
+        {
+            [pscustomobject]@{ Property = [string]$row.Property ; Value = [string]$row.Value }
+        } )
+
+        [pscustomobject]@{
+            Name         = [string]$saved.Name
+            Pid          = [string]$saved.Pid
+            User         = [string]$saved.User
+            StartText    = [string]$saved.StartText
+            EndText      = [string]$saved.EndText
+            DurationText = [string]$saved.DurationText
+            ExitText     = [string]$saved.ExitText
+            Indent       = [System.Windows.Thickness]::new( $Level * 16 , 0 , 0 , 0 )
+            LeftFrac     = [double]$saved.LeftFrac
+            RightFrac    = [double]$saved.RightFrac
+            BarBrush     = Get-BarBrush -barKind ([string]$saved.BarKind)
+            BarKind      = [string]$saved.BarKind
+            BarTip       = [string]$saved.BarTip
+            ExpanderVis  = if( $childNodes.Count ) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Hidden }
+            Details      = $details
+            Children     = $childNodes
+        }
+    } )
+    $result   ## emit unrolled; every caller wraps the result in @( ) and iterates it
+}
+
+Function Show-ProcessTreeWindow
+{
+    <#
+        Show the process objects in a WPF window like the Process Monitor process tree: an expandable, indented
+        tree in the first column, aligned columns for pid / user / start / end / duration / exit, and a graphical
+        timeline bar per process showing when it ran relative to the whole queried period.
+    #>
+    [CmdletBinding()]
+    Param
+    (
+        [Parameter(Mandatory=$true)]
+        [AllowEmptyCollection()]
+        [array]$Processes ,
+        [datetime]$PeriodStart ,
+        [datetime]$PeriodEnd ,
+        [int]$TimelineWidth = 320 ,
+        [string]$Title = 'Process Tree' ,
+        ## when reloading a saved file these two are supplied so the exact saved tree / header are shown instead of being rebuilt from $Processes
+        [array]$PrebuiltRootNodes ,
+        [string]$HeaderOverride
+    )
+
+    [bool]$fromSaved = ( $null -ne $PrebuiltRootNodes -and @( $PrebuiltRootNodes ).Count -gt 0 )
+
+    if( ! $fromSaved -and ( ! $Processes -or ! $Processes.Count ) )
+    {
+        Write-Warning 'No processes to show'
+        return
+    }
+
+    try
+    {
+        Add-Type -AssemblyName PresentationFramework , PresentationCore , WindowsBase -ErrorAction Stop
+    }
+    catch
+    {
+        Write-Warning "Unable to load WPF - $_. Use -treeView for the console tree instead"
+        return
+    }
+
+    [double]$totalSeconds = ( $PeriodEnd - $PeriodStart ).TotalSeconds
+    if( $totalSeconds -le 0 )
+    {
+        $totalSeconds = 1
+    }
+
+    if( -not $fromSaved )
+    {
+    ## stable id per process so we can key parent -> children
+    [int]$nextId = 0
+    ForEach( $proc in $Processes )
+    {
+        Add-Member -InputObject $proc -MemberType NoteProperty -Name '_TreeId' -Value ($nextId++) -Force
+    }
+
+    ## index by own pid (reused pids kept as a list)
+    [hashtable]$byPid = @{}
+    ForEach( $proc in $Processes )
+    {
+        if( $null -ne $proc.NewProcessId )
+        {
+            [int]$ownPid = $proc.NewProcessId
+            $list = $byPid[ $ownPid ]
+            if( ! $list )
+            {
+                $list = [System.Collections.Generic.List[object]]::new()
+                $byPid[ $ownPid ] = $list
+            }
+            $list.Add( $proc )
+        }
+    }
+
+    [hashtable]$childrenOf = @{}
+    $roots = [System.Collections.Generic.List[object]]::new()
+    ForEach( $proc in $Processes )
+    {
+        $parent = $null
+        if( $null -ne $proc.ProcessId -and $null -ne $proc.Start -and ( $candidates = $byPid[ ([int]$proc.ProcessId) ] ) )
+        {
+            ForEach( $candidate in $candidates )
+            {
+                if( $candidate._TreeId -ne $proc._TreeId -and $null -ne $candidate.Start -and $candidate.Start -le $proc.Start -and ( $null -eq $candidate.End -or $candidate.End -ge $proc.Start ) )
+                {
+                    if( ! $parent -or $candidate.Start -gt $parent.Start )
+                    {
+                        $parent = $candidate
+                    }
+                }
+            }
+        }
+        if( $parent )
+        {
+            $kids = $childrenOf[ $parent._TreeId ]
+            if( ! $kids )
+            {
+                $kids = [System.Collections.Generic.List[object]]::new()
+                $childrenOf[ $parent._TreeId ] = $kids
+            }
+            $kids.Add( $proc )
+        }
+        else
+        {
+            $roots.Add( $proc )
+        }
+    }
+
+    [scriptblock]$startKey = { if( $null -ne $_.Start ) { $_.Start } else { [datetime]::MaxValue } }
+
+    ## recursively build the view-model nodes WPF binds to
+    Function New-TreeNode
+    {
+        Param( $Process , [int]$Level )
+
+        $barStart = $Process.Start
+        $barEnd   = if( $null -ne $Process.End ) { $Process.End } else { $PeriodEnd }
+        if( $null -eq $barStart ) { $barStart = $barEnd }
+
+        [double]$leftFrac  = ( ( $barStart - $PeriodStart ).TotalSeconds / $totalSeconds )
+        [double]$rightFrac = ( ( $barEnd   - $PeriodStart ).TotalSeconds / $totalSeconds )
+        $leftFrac  = [math]::Max( 0.0 , [math]::Min( 1.0 , $leftFrac ) )
+        $rightFrac = [math]::Max( 0.0 , [math]::Min( 1.0 , $rightFrac ) )
+        if( $rightFrac -lt $leftFrac ) { $rightFrac = $leftFrac }
+        ## $leftFrac / $rightFrac (0..1 of the period) drive the bar; a converter turns them + the live cell width
+        ## into a pixel offset and width in XAML, so the bar resizes with the window.
+
+        ## BarKind names the colour category so it can be saved and mapped back to the same brush on reload
+        [string]$barKind =
+            if( $Process.PSObject.Properties[ 'Crashed' ] -and $Process.Crashed -eq 'Yes' ) { 'crashed' }
+            elseif( $null -eq $Process.Start ) { 'exitonly' }
+            elseif( $null -eq $Process.End )   { 'running' }
+            else                               { 'exited' }
+        $brush = Get-BarBrush -barKind $barKind
+
+        $childNodes = [System.Collections.Generic.List[object]]::new()
+        $kids = $childrenOf[ $Process._TreeId ]
+        if( $kids -and $kids.Count )
+        {
+            ForEach( $kid in @( $kids | Sort-Object -Property @{ Expression = $startKey } ) )
+            {
+                $childNodes.Add( ( New-TreeNode -Process $kid -Level ( $Level + 1 ) ) )
+            }
+        }
+
+        [string]$name = if( $Process.NewProcessName ) { Split-Path -Path $Process.NewProcessName -Leaf } else { '?' }
+        [string]$user = if( $Process.PSObject.Properties[ 'SubjectUserName' ] -and $Process.SubjectUserName ) { '{0}\{1}' -f $Process.SubjectDomainName , $Process.SubjectUserName } else { '' }
+
+        ## every property of the underlying process, as name/value rows, for the double-click details dialog (includes CommandLine)
+        [array]$details = @( $Process.PSObject.Properties | Where-Object { $_.Name -ne '_TreeId' } | Sort-Object -Property Name | ForEach-Object {
+            [pscustomobject]@{ Property = $_.Name ; Value = $(if( $null -ne $_.Value ) { [string]$_.Value } else { '' }) }
+        } )
+
+        [pscustomobject]@{
+            Name         = $name
+            Pid          = [string]$Process.NewProcessId
+            User         = $user
+            StartText    = if( $null -ne $Process.Start ) { Get-Date -Date $Process.Start -Format 'HH:mm:ss.fff' } else { '' }
+            EndText      = if( $null -ne $Process.End )   { Get-Date -Date $Process.End   -Format 'HH:mm:ss.fff' } else { if( $null -ne $Process.Start ) { '(running)' } else { '' } }
+            DurationText = if( $null -ne $Process.Duration ) { '{0} s' -f [math]::Round( [double]$Process.Duration , 1 ) } else { '' }
+            ExitText     = if( $Process.PSObject.Properties[ 'Exit Code' ] -and $null -ne $Process.'Exit Code' ) { '0x{0:x}' -f ([int]$Process.'Exit Code') } else { '' }
+            Indent       = [System.Windows.Thickness]::new( $Level * 16 , 0 , 0 , 0 )
+            LeftFrac     = [double]$leftFrac
+            RightFrac    = [double]$rightFrac
+            BarBrush     = $brush
+            BarKind      = $barKind
+            BarTip       = ( '{0} -> {1}{2}' -f $(if( $null -ne $Process.Start ){ Get-Date -Date $Process.Start -Format G } else { '?' }) , $(if( $null -ne $Process.End ){ Get-Date -Date $Process.End -Format G } else { 'running' }) , $(if( $null -ne $Process.Duration ){ '  ({0}s)' -f [math]::Round([double]$Process.Duration,1) } else { '' }) )
+            ExpanderVis  = if( $childNodes.Count ) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Hidden }
+            Details      = $details
+            Children     = $childNodes
+        }
+    }
+
+    [array]$rootNodes = @( $roots | Sort-Object -Property @{ Expression = $startKey } | ForEach-Object { New-TreeNode -Process $_ -Level 0 } )
+
+    ## tidy up the helper property
+    ForEach( $proc in $Processes )
+    {
+        $proc.PSObject.Properties.Remove( '_TreeId' )
+    }
+    }
+    else
+    {
+        [array]$rootNodes = @( $PrebuiltRootNodes )   ## reloaded from a saved file
+    }
+
+    ## Converter that turns (cell width, leftFrac, rightFrac) into the timeline bar's pixel width / left margin, so
+    ## the bar is recomputed from the live cell width every time the window (and therefore the cell) is resized.
+    if( -not ( [System.Management.Automation.PSTypeName]'ProcTree.BarConverter' ).Type )
+    {
+        Add-Type -ReferencedAssemblies PresentationFramework , PresentationCore , WindowsBase , System.Xaml -TypeDefinition @'
+using System;
+using System.Globalization;
+using System.Windows;
+using System.Windows.Data;
+namespace ProcTree {
+  public class BarConverter : IMultiValueConverter {
+    public object Convert(object[] v, Type targetType, object parameter, CultureInfo c) {
+      bool wantWidth = (parameter as string) == "width";
+      if (v == null || v.Length < 3 || !(v[0] is double)) return wantWidth ? (object)0.0 : (object)new Thickness(0);
+      double w = (double)v[0];
+      double lf = v[1] == null ? 0 : System.Convert.ToDouble(v[1]);
+      double rf = v[2] == null ? 0 : System.Convert.ToDouble(v[2]);
+      if (double.IsNaN(w) || w <= 0) w = 0;
+      if (rf < lf) rf = lf;
+      double width = Math.Max(2.0, (rf - lf) * w);
+      double left = Math.Max(0.0, lf * w);
+      if (left + width > w) left = Math.Max(0.0, w - width);
+      return wantWidth ? (object)width : (object)new Thickness(left, 0, 0, 0);
+    }
+    public object[] ConvertBack(object v, Type[] t, object p, CultureInfo c) { throw new NotSupportedException(); }
+  }
+}
+'@
+    }
+    [string]$convAsm = ( [ProcTree.BarConverter].Assembly.GetName().Name )
+
+    [int]$wProc = 300 ; [int]$wPid = 55 ; [int]$wUser = 150 ; [int]$wStart = 110 ; [int]$wEnd = 110 ; [int]$wDur = 80 ; [int]$wExit = 70 ; [int]$tlMin = 140
+    [int]$fixedWidth  = $wProc + $wPid + $wUser + $wStart + $wEnd + $wDur + $wExit
+    [int]$windowWidth = $fixedWidth + $TimelineWidth + 60   ## initial size; the timeline column is the only one that grows
+    [int]$windowMin   = $fixedWidth + $tlMin + 60           ## below this the timeline stops shrinking
+    [string]$headerText = if( $fromSaved -and -not [string]::IsNullOrEmpty( $HeaderOverride ) ) { $HeaderOverride }
+        else { 'Timeline  {0}  ->  {1}      ({2} process starts)      bars: green = running, blue = exited, red = crashed, grey = exit only' -f (Get-Date -Date $PeriodStart -Format G) , (Get-Date -Date $PeriodEnd -Format G) , $Processes.Count }
+
+    ## Fixed columns for everything except the timeline, which is a star column so it (and the bars in it) grow and shrink with the window.
+    [string]$columnDefs = @"
+        <ColumnDefinition Width="$wProc"/>
+        <ColumnDefinition Width="$wPid"/>
+        <ColumnDefinition Width="$wUser"/>
+        <ColumnDefinition Width="$wStart"/>
+        <ColumnDefinition Width="$wEnd"/>
+        <ColumnDefinition Width="$wDur"/>
+        <ColumnDefinition Width="$wExit"/>
+        <ColumnDefinition Width="*" MinWidth="$tlMin"/>
+"@
+
+    ## Shared control styles for both windows. They colour themselves entirely from DynamicResource brushes (WinBg, Fg,
+    ## PanelBg, etc.) that Set-WindowTheme supplies from code, so flipping the theme at runtime recolours everything live.
+    ## Kept free of $ and backticks so it can be dropped verbatim into the (double-quoted) window XAML here-strings.
+    [string]$themeXaml = @'
+    <Style TargetType="{x:Type TextBox}">
+      <Setter Property="Background" Value="{DynamicResource TextBoxBg}"/>
+      <Setter Property="Foreground" Value="{DynamicResource Fg}"/>
+      <Setter Property="CaretBrush" Value="{DynamicResource Fg}"/>
+      <Setter Property="BorderBrush" Value="{DynamicResource PanelBorder}"/>
+      <Setter Property="Padding" Value="2,1,2,1"/>
+    </Style>
+    <Style TargetType="{x:Type Button}">
+      <Setter Property="Foreground" Value="{DynamicResource Fg}"/>
+      <Setter Property="Background" Value="{DynamicResource ButtonBg}"/>
+      <Setter Property="BorderBrush" Value="{DynamicResource PanelBorder}"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="{x:Type Button}">
+            <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="2" SnapsToDevicePixels="True">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource ButtonHoverBg}"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource SelBg}"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Opacity" Value="0.5"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="{x:Type CheckBox}">
+      <Setter Property="Foreground" Value="{DynamicResource Fg}"/>
+    </Style>
+    <Style TargetType="{x:Type DataGridColumnHeader}">
+      <Setter Property="Background" Value="{DynamicResource PanelBg}"/>
+      <Setter Property="Foreground" Value="{DynamicResource Fg}"/>
+      <Setter Property="BorderBrush" Value="{DynamicResource PanelBorder}"/>
+      <Setter Property="BorderThickness" Value="0,0,1,1"/>
+      <Setter Property="Padding" Value="6,3,6,3"/>
+      <Setter Property="FontWeight" Value="Bold"/>
+    </Style>
+    <Style TargetType="{x:Type DataGridCell}">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Foreground" Value="{DynamicResource Fg}"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="{x:Type DataGridCell}">
+            <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" Padding="4,2,4,2">
+              <ContentPresenter VerticalAlignment="Center"/>
+            </Border>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+      <Style.Triggers>
+        <Trigger Property="IsSelected" Value="True">
+          <Setter Property="Background" Value="{DynamicResource SelBg}"/>
+          <Setter Property="Foreground" Value="{DynamicResource SelFg}"/>
+        </Trigger>
+      </Style.Triggers>
+    </Style>
+'@
+
+    [string]$xaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:conv="clr-namespace:ProcTree;assembly=$convAsm"
+        Title="$Title" Height="720" Width="$windowWidth" MinWidth="$windowMin" MinHeight="300" WindowStartupLocation="CenterScreen"
+        Background="{DynamicResource WinBg}" TextElement.Foreground="{DynamicResource Fg}">
+  <Window.Resources>
+    <conv:BarConverter x:Key="BarConverter"/>
+$themeXaml
+  </Window.Resources>
+  <DockPanel>
+    <TextBlock x:Name="Header" DockPanel.Dock="Top" Margin="8,8,8,4" FontWeight="Bold" TextWrapping="Wrap"/>
+    <Border DockPanel.Dock="Top" Background="{DynamicResource PanelBg}" BorderBrush="{DynamicResource PanelBorder}" BorderThickness="0,1,0,1" Margin="8,0,8,0">
+      <!-- the right padding reserves space for the tree's always-on vertical scrollbar so header columns line up with the rows -->
+      <Grid Margin="5,3,20,3">
+        <Grid.ColumnDefinitions>
+$columnDefs
+        </Grid.ColumnDefinitions>
+        <TextBlock Grid.Column="0" Text="Process" FontWeight="Bold"/>
+        <TextBlock Grid.Column="1" Text="PID" FontWeight="Bold"/>
+        <TextBlock Grid.Column="2" Text="User" FontWeight="Bold"/>
+        <TextBlock Grid.Column="3" Text="Start" FontWeight="Bold"/>
+        <TextBlock Grid.Column="4" Text="End" FontWeight="Bold"/>
+        <TextBlock Grid.Column="5" Text="Duration" FontWeight="Bold"/>
+        <TextBlock Grid.Column="6" Text="Exit" FontWeight="Bold"/>
+        <TextBlock Grid.Column="7" Text="Timeline" FontWeight="Bold"/>
+      </Grid>
+    </Border>
+    <!-- per column filter row: type a regex in a box to keep only processes whose column matches it (ancestors of matches are kept so the tree stays intact) -->
+    <Border DockPanel.Dock="Top" Background="{DynamicResource FilterBg}" BorderBrush="{DynamicResource PanelBorder}" BorderThickness="0,0,0,1" Margin="8,0,8,0">
+      <Grid Margin="5,3,20,4">
+        <Grid.ColumnDefinitions>
+$columnDefs
+        </Grid.ColumnDefinitions>
+        <TextBox Grid.Column="0" x:Name="Filter0" Margin="0,0,4,0" ToolTip="Filter by process name (regex, case-insensitive)"/>
+        <TextBox Grid.Column="1" x:Name="Filter1" Margin="0,0,4,0" ToolTip="Filter by PID (regex, case-insensitive)"/>
+        <TextBox Grid.Column="2" x:Name="Filter2" Margin="0,0,4,0" ToolTip="Filter by user (regex, case-insensitive)"/>
+        <TextBox Grid.Column="3" x:Name="Filter3" Margin="0,0,4,0" ToolTip="Filter by start (regex, case-insensitive)"/>
+        <TextBox Grid.Column="4" x:Name="Filter4" Margin="0,0,4,0" ToolTip="Filter by end (regex, case-insensitive)"/>
+        <TextBox Grid.Column="5" x:Name="Filter5" Margin="0,0,4,0" ToolTip="Filter by duration (regex, case-insensitive)"/>
+        <TextBox Grid.Column="6" x:Name="Filter6" Margin="0,0,4,0" ToolTip="Filter by exit code (regex, case-insensitive)"/>
+        <Button  Grid.Column="7" x:Name="ClearFilter" Content="Clear filters" Padding="8,0" HorizontalAlignment="Left" ToolTip="Clear all column filters"/>
+      </Grid>
+    </Border>
+    <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="8,4,8,8">
+      <CheckBox x:Name="DarkToggle" Content="Dark mode" VerticalAlignment="Center" Margin="0,0,16,0"/>
+      <Button x:Name="SaveAllButton" Padding="12,3" Margin="0,0,8,0" Content="Save all..." ToolTip="Save the whole tree and all details to a file that can be reloaded with -loadFile"/>
+      <Button x:Name="CopyJsonButton" Padding="16,3" Content="Copy selected as JSON"/>
+      <Button x:Name="CoffeeButton" Cursor="Hand" ToolTip="Buy me a coffee!" Height="30" Margin="12,0,0,0" Padding="4,2">
+        <Viewbox Stretch="Uniform">
+          <Image x:Name="CoffeeImage" Stretch="Fill"/>
+        </Viewbox>
+      </Button>
+    </StackPanel>
+    <TreeView x:Name="Tree" Margin="8,2,8,8" Background="{DynamicResource WinBg}" Foreground="{DynamicResource Fg}" BorderBrush="{DynamicResource PanelBorder}" BorderThickness="1"
+              ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.VerticalScrollBarVisibility="Visible" FontFamily="Consolas">
+      <TreeView.Resources>
+        <Style x:Key="ExpanderToggle" TargetType="{x:Type ToggleButton}">
+          <Setter Property="Focusable" Value="False"/>
+          <Setter Property="Width" Value="16"/>
+          <Setter Property="Height" Value="16"/>
+          <Setter Property="Template">
+            <Setter.Value>
+              <ControlTemplate TargetType="{x:Type ToggleButton}">
+                <Border Background="Transparent" Width="16" Height="16">
+                  <Path x:Name="Arrow" Fill="{DynamicResource ArrowFill}" HorizontalAlignment="Center" VerticalAlignment="Center" Data="M 0 0 L 4 4 L 0 8 Z"/>
+                </Border>
+                <ControlTemplate.Triggers>
+                  <Trigger Property="IsChecked" Value="True">
+                    <Setter TargetName="Arrow" Property="Data" Value="M 0 0 L 8 0 L 4 4 Z"/>
+                  </Trigger>
+                </ControlTemplate.Triggers>
+              </ControlTemplate>
+            </Setter.Value>
+          </Setter>
+        </Style>
+      </TreeView.Resources>
+      <TreeView.ItemContainerStyle>
+        <Style TargetType="{x:Type TreeViewItem}">
+          <Setter Property="IsExpanded" Value="True"/>
+          <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+          <Setter Property="Template">
+            <Setter.Value>
+              <ControlTemplate TargetType="{x:Type TreeViewItem}">
+                <StackPanel>
+                  <Border x:Name="Bd" Background="Transparent" Padding="0,1,0,1">
+                    <ContentPresenter ContentSource="Header" HorizontalAlignment="Stretch"/>
+                  </Border>
+                  <ItemsPresenter x:Name="ItemsHost"/>
+                </StackPanel>
+                <ControlTemplate.Triggers>
+                  <Trigger Property="IsExpanded" Value="False">
+                    <Setter TargetName="ItemsHost" Property="Visibility" Value="Collapsed"/>
+                  </Trigger>
+                  <Trigger Property="IsSelected" Value="True">
+                    <Setter TargetName="Bd" Property="Background" Value="{DynamicResource SelBg}"/>
+                  </Trigger>
+                </ControlTemplate.Triggers>
+              </ControlTemplate>
+            </Setter.Value>
+          </Setter>
+        </Style>
+      </TreeView.ItemContainerStyle>
+      <TreeView.ItemTemplate>
+        <HierarchicalDataTemplate ItemsSource="{Binding Children}">
+          <!-- set the row text colour here (not relying on inheritance, which the generated TreeViewItem blocks) so rows stay readable in dark mode, matching the details grid -->
+          <Grid TextElement.Foreground="{DynamicResource Fg}">
+            <Grid.ColumnDefinitions>
+$columnDefs
+            </Grid.ColumnDefinitions>
+            <Grid Grid.Column="0" ClipToBounds="True">
+              <StackPanel Orientation="Horizontal" Margin="{Binding Indent}">
+                <ToggleButton Style="{StaticResource ExpanderToggle}" Visibility="{Binding ExpanderVis}"
+                              IsChecked="{Binding IsExpanded, RelativeSource={RelativeSource AncestorType={x:Type TreeViewItem}}, Mode=TwoWay}"/>
+                <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Margin="3,0,0,0"/>
+              </StackPanel>
+            </Grid>
+            <TextBlock Grid.Column="1" Text="{Binding Pid}" VerticalAlignment="Center"/>
+            <TextBlock Grid.Column="2" Text="{Binding User}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+            <TextBlock Grid.Column="3" Text="{Binding StartText}" VerticalAlignment="Center"/>
+            <TextBlock Grid.Column="4" Text="{Binding EndText}" VerticalAlignment="Center"/>
+            <TextBlock Grid.Column="5" Text="{Binding DurationText}" VerticalAlignment="Center"/>
+            <TextBlock Grid.Column="6" Text="{Binding ExitText}" VerticalAlignment="Center"/>
+            <!-- timeline cell: a full-width track with the bar sized/positioned from the live cell width, so it resizes with the window -->
+            <Grid x:Name="TlCell" Grid.Column="7" Margin="2,0,2,0">
+              <Border Background="{DynamicResource TrackBg}" Height="13" HorizontalAlignment="Stretch" VerticalAlignment="Center"/>
+              <Border HorizontalAlignment="Left" VerticalAlignment="Center" Height="13" CornerRadius="1"
+                      Background="{Binding BarBrush}" ToolTip="{Binding BarTip}">
+                <Border.Width>
+                  <MultiBinding Converter="{StaticResource BarConverter}" ConverterParameter="width">
+                    <Binding Path="ActualWidth" ElementName="TlCell"/>
+                    <Binding Path="LeftFrac"/>
+                    <Binding Path="RightFrac"/>
+                  </MultiBinding>
+                </Border.Width>
+                <Border.Margin>
+                  <MultiBinding Converter="{StaticResource BarConverter}" ConverterParameter="margin">
+                    <Binding Path="ActualWidth" ElementName="TlCell"/>
+                    <Binding Path="LeftFrac"/>
+                    <Binding Path="RightFrac"/>
+                  </MultiBinding>
+                </Border.Margin>
+              </Border>
+            </Grid>
+          </Grid>
+        </HierarchicalDataTemplate>
+      </TreeView.ItemTemplate>
+    </TreeView>
+  </DockPanel>
+</Window>
+"@
+
+    ## Show on a dedicated STA runspace so it works whatever apartment the script was started in (a plain .NET
+    ## thread has no PowerShell runspace, so the scriptblock is run via a PowerShell instance on an STA runspace).
+    [string]$uiScript = @'
+param( $xaml , $headerText , $rootNodes , $themeXaml )
+Add-Type -AssemblyName PresentationFramework , PresentationCore , WindowsBase , System.Xaml
+
+## The dark mode choice is remembered between runs under HKCU so the window opens in the last-used theme
+$script:darkModeRegPath = 'HKCU:\Software\guyleech\process durations'
+function Get-DarkModePreference
+{
+    try
+    {
+        $value = Get-ItemProperty -Path $script:darkModeRegPath -Name 'DarkMode' -ErrorAction Stop
+        [bool][int]$value.DarkMode
+    }
+    catch { $false }
+}
+function Set-DarkModePreference( [bool]$dark )
+{
+    try
+    {
+        if( -not ( Test-Path -Path $script:darkModeRegPath ) )
+        {
+            $null = New-Item -Path $script:darkModeRegPath -Force
+        }
+        Set-ItemProperty -Path $script:darkModeRegPath -Name 'DarkMode' -Value ([int][bool]$dark) -Type DWord
+    }
+    catch {}
+}
+
+## Current theme for the window and any details dialogs it opens. The windows reference their colours via DynamicResource
+## keys (WinBg, Fg, ...) and this function supplies the actual brushes from code, so toggling the theme recolours live.
+$script:darkMode = Get-DarkModePreference
+function Set-WindowTheme( $win , [bool]$dark )
+{
+    $colours = if( $dark )
+    {
+        @{ WinBg = '#1E1E1E' ; PanelBg = '#2D2D30' ; FilterBg = '#252526' ; Fg = '#E6E6E6' ; PanelBorder = '#3F3F46' ;
+           SelBg = '#094771' ; SelFg = '#FFFFFF' ; TrackBg = '#3A3A3D' ; ArrowFill = '#CCCCCC' ; TextBoxBg = '#333337' ;
+           GridLine = '#3F3F46' ; AltRowBg = '#262628' ; ButtonBg = '#3A3A3D' ; ButtonHoverBg = '#4A4A4F' ; InvalidBg = '#5A1D1D' }
+    }
+    else
+    {
+        @{ WinBg = '#FFFFFF' ; PanelBg = '#F0F0F0' ; FilterBg = '#FAFAFA' ; Fg = '#000000' ; PanelBorder = '#CCCCCC' ;
+           SelBg = '#CCE8FF' ; SelFg = '#000000' ; TrackBg = '#EEEEEE' ; ArrowFill = '#555555' ; TextBoxBg = '#FFFFFF' ;
+           GridLine = '#DDDDDD' ; AltRowBg = '#F7F7F7' ; ButtonBg = '#F5F5F5' ; ButtonHoverBg = '#E5F1FB' ; InvalidBg = '#FFE4E1' }
+    }
+    ForEach( $key in $colours.Keys )
+    {
+        $brush = [System.Windows.Media.SolidColorBrush]::new( [System.Windows.Media.ColorConverter]::ConvertFromString( $colours[ $key ] ) )
+        $brush.Freeze()
+        $win.Resources[ $key ] = $brush
+    }
+}
+
+## Buy Me A Coffee icon (base64 JPEG) and a helper to turn it into a frozen image source for the WPF button
+[string]$buyMeACoffee = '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'
+
+function Convert-Base64ToImageSource( $base64 )
+{
+    $bytes  = [Convert]::FromBase64String( $base64 )
+    $stream = New-Object System.IO.MemoryStream( , $bytes )
+    $image  = New-Object System.Windows.Media.Imaging.BitmapImage
+    $image.BeginInit()
+    $image.StreamSource = $stream
+    $image.CacheOption  = 'OnLoad'
+    $image.EndInit()
+    $image.Freeze()
+    $image
+}
+
+## All of a node's properties (the full detail set, not just the on-screen columns) as a JSON object
+function Get-NodeJson( $node )
+{
+    $ordered = [ordered]@{}
+    ForEach( $row in $node.Details )
+    {
+        $ordered[ [string]$row.Property ] = $row.Value
+    }
+    $ordered | ConvertTo-Json -Depth 3
+}
+
+## Turn one view-model node (and its subtree) into a plain, serialisable object for the Save all file. BarKind is stored
+## rather than the brush, and the parent/child relationship is preserved by the nested Children. Build-SavedTreeNodes
+## (in the main script) reverses this on reload to reproduce the same tree, bars and details.
+function Convert-NodeForSave( $node )
+{
+    [ordered]@{
+        Name         = [string]$node.Name
+        Pid          = [string]$node.Pid
+        User         = [string]$node.User
+        StartText    = [string]$node.StartText
+        EndText      = [string]$node.EndText
+        DurationText = [string]$node.DurationText
+        ExitText     = [string]$node.ExitText
+        LeftFrac     = [double]$node.LeftFrac
+        RightFrac    = [double]$node.RightFrac
+        BarKind      = [string]$node.BarKind
+        BarTip       = [string]$node.BarTip
+        Details      = @( ForEach( $row in $node.Details ) { [ordered]@{ Property = [string]$row.Property ; Value = [string]$row.Value } } )
+        Children     = @( ForEach( $child in $node.Children ) { Convert-NodeForSave -node $child } )
+    }
+}
+
+## Flash a short confirmation on a button then restore its label (self-contained so it survives the click scope ending)
+function Set-ButtonFlash( $button , $message , $original )
+{
+    $button.Content = $message
+    $flashTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $flashTimer.Interval = [TimeSpan]::FromMilliseconds( 1200 )
+    $flashTimer.Tag = @( $button , $original )
+    $flashTimer.add_Tick( { param( $ts , $te ) $ts.Stop() ; $ts.Tag[0].Content = $ts.Tag[1] } )
+    $flashTimer.Start()
+}
+
+## Copy the tree's selected process (its full detail set) to the clipboard as JSON, used by both the Copy button and Ctrl+C
+function Invoke-CopySelected( $tree , $button )
+{
+    $node = $tree.SelectedItem
+    if( -not $node )
+    {
+        if( $button ) { Set-ButtonFlash -button $button -message 'Select a process first' -original 'Copy selected as JSON' }
+        return
+    }
+    try
+    {
+        [System.Windows.Clipboard]::SetText( [string]( Get-NodeJson $node ) )
+        if( $button ) { Set-ButtonFlash -button $button -message 'Copied!' -original 'Copy selected as JSON' }
+    }
+    catch
+    {
+        if( $button ) { Set-ButtonFlash -button $button -message 'Copy failed' -original 'Copy selected as JSON' }
+    }
+}
+
+## Does this node's own column value match the regex of every active column filter (case-insensitive)? The patterns in
+## $filters have already been validated in Invoke-TreeFilter, so -match cannot throw on a bad expression here.
+function Test-NodeSelfMatch( $node , $filters )
+{
+    ForEach( $filter in $filters )
+    {
+        $value = [string]$node.( $filter.Prop )
+        if( $value -notmatch $filter.Text )
+        {
+            return $false
+        }
+    }
+    return $true
+}
+
+## Shallow clone of a node with a different child collection, recomputing the expander visibility for those children
+function Copy-NodeWithChildren( $node , $children )
+{
+    [pscustomobject]@{
+        Name         = $node.Name
+        Pid          = $node.Pid
+        User         = $node.User
+        StartText    = $node.StartText
+        EndText      = $node.EndText
+        DurationText = $node.DurationText
+        ExitText     = $node.ExitText
+        Indent       = $node.Indent
+        LeftFrac     = $node.LeftFrac
+        RightFrac    = $node.RightFrac
+        BarBrush     = $node.BarBrush
+        BarTip       = $node.BarTip
+        ExpanderVis  = $(if( $children.Count ) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Hidden })
+        Details      = $node.Details
+        Children     = $children
+    }
+}
+
+## Return the nodes to display under the given filters: a node that matches is kept with its whole original subtree,
+## and a node that does not match is kept only if one of its descendants does (so the matched rows keep their context).
+function Select-FilteredNodes( $nodes , $filters )
+{
+    $result = [System.Collections.Generic.List[object]]::new()
+    ForEach( $node in @( $nodes ) )
+    {
+        if( Test-NodeSelfMatch -node $node -filters $filters )
+        {
+            $result.Add( ( Copy-NodeWithChildren -node $node -children $node.Children ) )
+        }
+        else
+        {
+            $childMatches = Select-FilteredNodes -nodes $node.Children -filters $filters
+            if( $childMatches.Count )
+            {
+                $result.Add( ( Copy-NodeWithChildren -node $node -children $childMatches ) )
+            }
+        }
+    }
+    , $result
+}
+
+## Get the value of one named property from a node's Details rows (empty string if it has no such row)
+function Get-DetailValue( $node , $name )
+{
+    $match = $node.Details | Where-Object { $_.Property -eq $name } | Select-Object -First 1
+    if( $match ) { [string]$match.Value } else { '' }
+}
+
+## Open Explorer with the given executable selected (or its folder if the file has gone), for the Show in Explorer menu item
+function Show-InExplorer( $path )
+{
+    if( [string]::IsNullOrWhiteSpace( $path ) )
+    {
+        [void][System.Windows.MessageBox]::Show( 'No path is available for this item' , 'Show in Explorer' )
+        return
+    }
+    if( Test-Path -LiteralPath $path )
+    {
+        Start-Process -FilePath explorer.exe -ArgumentList ( '/select,"{0}"' -f $path )
+    }
+    else
+    {
+        $folder = Split-Path -Path $path -Parent
+        if( $folder -and ( Test-Path -LiteralPath $folder ) )
+        {
+            Start-Process -FilePath explorer.exe -ArgumentList ( '"{0}"' -f $folder )   ## file gone, open its folder
+        }
+        else
+        {
+            [void][System.Windows.MessageBox]::Show( ( "Cannot find:`n{0}" -f $path ) , 'Show in Explorer' )
+        }
+    }
+}
+
+## Gather one running process's live details (start time, owner, command line, file version, hosted services) and show
+## them in a details dialog. Shared by the "is it still running" checks so the same rich view is produced wherever a
+## live process is found. $proc is a System.Diagnostics.Process already known to be running on this machine.
+function Show-LiveProcessDetails( $proc , $ownerWindow )
+{
+    [int]$procId = $proc.Id
+    $startTime      = try { $proc.StartTime }  catch { $null }
+    $path           = try { $proc.Path }       catch { $null }
+    $company        = try { $proc.Company }     catch { $null }
+    $description    = try { $proc.Description } catch { $null }
+    $fileVersion    = try { if( $path ) { ( Get-Item -LiteralPath $path -ErrorAction Stop ).VersionInfo.FileVersion } }    catch { $null }
+    $productVersion = try { if( $path ) { ( Get-Item -LiteralPath $path -ErrorAction Stop ).VersionInfo.ProductVersion } } catch { $null }
+
+    $owner = $null ; $commandLine = $null
+    $cimProc = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$procId" -ErrorAction SilentlyContinue
+    if( $cimProc )
+    {
+        $commandLine = $cimProc.CommandLine
+        try
+        {
+            $ownerResult = Invoke-CimMethod -InputObject $cimProc -MethodName GetOwner -ErrorAction SilentlyContinue
+            if( $ownerResult -and $ownerResult.ReturnValue -eq 0 )
+            {
+                $owner = ( '{0}\{1}' -f $ownerResult.Domain , $ownerResult.User )
+            }
+        }
+        catch {}
+    }
+
+    [array]$services = @( Get-CimInstance -ClassName Win32_Service -Filter "ProcessId=$procId" -ErrorAction SilentlyContinue )
+    [bool]$isService = $services.Count -gt 0
+
+    $details = [System.Collections.Generic.List[object]]::new()
+    $addRow = { param( $property , $value ) $details.Add( [pscustomobject]@{ Property = $property ; Value = $(if( $null -ne $value ) { [string]$value } else { '' }) } ) }
+    & $addRow 'Still running' 'Yes'
+    & $addRow 'Name'          $proc.ProcessName
+    & $addRow 'PID'           $proc.Id
+    & $addRow 'Start time'    $(if( $startTime ) { Get-Date -Date $startTime -Format G })
+    & $addRow 'Owner'         $owner
+    & $addRow 'Session Id'    $proc.SessionId
+    & $addRow 'Path'          $path
+    & $addRow 'Company'       $company
+    & $addRow 'Description'   $description
+    & $addRow 'File version'    $fileVersion
+    & $addRow 'Product version' $productVersion
+    & $addRow 'Command line'  $commandLine
+    & $addRow 'Is service'    $(if( $isService ) { 'Yes' } else { 'No' })
+    if( $isService )
+    {
+        & $addRow 'Service name'         ( ( $services | ForEach-Object { $_.Name } )        -join ', ' )
+        & $addRow 'Service display name' ( ( $services | ForEach-Object { $_.DisplayName } ) -join ', ' )
+        & $addRow 'Service state'        ( ( $services | ForEach-Object { $_.State } )       -join ', ' )
+        & $addRow 'Service start mode'   ( ( $services | ForEach-Object { $_.StartMode } )   -join ', ' )
+    }
+
+    $liveNode = [pscustomobject]@{
+        Name    = $proc.ProcessName
+        Pid     = [string]$proc.Id
+        Details = @( $details )
+    }
+    Show-ProcessDetails -node $liveNode -owner $ownerWindow
+}
+
+## Search this machine's Security event log for the process-exit (4689) event for a pid + exe at or after a given time and
+## show it in a details dialog. Used when the parent process is no longer running, and to find a process's own termination
+## when it happened outside the time window the script queried. Pids are reused, so the exe leaf name is matched too. If no
+## exit event is found the pid is checked live, and if the same process (exe, command line and parent, where known) is
+## still running its live details are shown instead.
+function Show-ProcessExitFromLog( $targetPid , $exeName , $afterText , $computer , $label , $ownerWindow , $expectedCommandLine , $expectedParentPid )
+{
+    [int]$procId = 0
+    if( -not [int]::TryParse( [string]$targetPid , [ref]$procId ) -or $procId -le 0 )
+    {
+        [void][System.Windows.MessageBox]::Show( ( 'There is no valid process id for {0}' -f $label ) , 'Process exit lookup' )
+        return
+    }
+
+    ## the event log search can only read this machine's log, so refuse it for events collected from a different computer
+    if( $computer -and $computer -ne $env:COMPUTERNAME -and $computer -ne '.' )
+    {
+        [void][System.Windows.MessageBox]::Show( ( "These events are from {0}.`nThe event log can only be searched on this computer ({1})." -f $computer , $env:COMPUTERNAME ) , 'Process exit lookup' )
+        return
+    }
+
+    [string]$exeLeaf = ''
+    if( -not [string]::IsNullOrWhiteSpace( $exeName ) )
+    {
+        try { $exeLeaf = [System.IO.Path]::GetFileName( [string]$exeName ) } catch { $exeLeaf = [string]$exeName }
+    }
+
+    ## scan the Security log forward from the given time; the first 4689 for this pid + exe is the termination we want
+    [hashtable]$filter = @{ LogName = 'Security' ; Id = 4689 }
+    [datetime]$after = [datetime]::MinValue
+    if( -not [string]::IsNullOrWhiteSpace( $afterText ) )
+    {
+        [datetime]$parsed = [datetime]::MinValue
+        if( [datetime]::TryParse( [string]$afterText , [ref]$parsed ) )
+        {
+            $after = $parsed
+            $filter[ 'StartTime' ] = $parsed
+        }
+    }
+
+    $exitEvent = $null
+    [string]$searchError = $null
+    [System.Windows.Input.Mouse]::OverrideCursor = [System.Windows.Input.Cursors]::Wait
+    try
+    {
+        ## Select -First 1 stops Get-WinEvent as soon as the match is found, so the whole log is not read. In 4689,
+        ## Properties[5] is the exiting process's own pid, Properties[6] its image path and Properties[4] the exit code.
+        $exitEvent = Get-WinEvent -FilterHashtable $filter -Oldest -ErrorAction Stop | Where-Object {
+            ( $_.Properties[ 5 ].Value -as [int] ) -eq $procId -and
+            ( [string]::IsNullOrEmpty( $exeLeaf ) -or [System.IO.Path]::GetFileName( [string]$_.Properties[ 6 ].Value ) -eq $exeLeaf )
+        } | Select-Object -First 1
+    }
+    catch
+    {
+        $searchError = $_.Exception.Message
+    }
+    finally
+    {
+        [System.Windows.Input.Mouse]::OverrideCursor = $null
+    }
+
+    if( -not $exitEvent )
+    {
+        ## No exit event. The process may simply still be running (its exit has not happened, or was not audited). If the
+        ## log was actually read, check the live pid and, when it is the same process (exe, command line and parent where
+        ## known, so a reused pid is not mistaken for it), show its live details instead.
+        if( -not $searchError )
+        {
+            $runningProc = Get-Process -Id $procId -ErrorAction SilentlyContinue
+            if( $runningProc )
+            {
+                [bool]$sameProcess = $true
+                $mismatch = [System.Collections.Generic.List[string]]::new()
+                $runPath  = try { $runningProc.Path } catch { $null }
+                if( $exeLeaf -and $runPath -and [System.IO.Path]::GetFileName( $runPath ) -ne $exeLeaf )
+                {
+                    $sameProcess = $false ; $mismatch.Add( 'different executable' )
+                }
+                $cimRunning = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$procId" -ErrorAction SilentlyContinue
+                if( -not [string]::IsNullOrWhiteSpace( $expectedCommandLine ) -and $cimRunning -and -not [string]::IsNullOrWhiteSpace( $cimRunning.CommandLine ) -and $cimRunning.CommandLine -ne [string]$expectedCommandLine )
+                {
+                    $sameProcess = $false ; $mismatch.Add( 'different command line' )
+                }
+                [int]$parentExpected = 0
+                if( [int]::TryParse( [string]$expectedParentPid , [ref]$parentExpected ) -and $parentExpected -gt 0 -and $cimRunning -and $cimRunning.ParentProcessId -ne $parentExpected )
+                {
+                    $sameProcess = $false ; $mismatch.Add( 'different parent process' )
+                }
+
+                if( $sameProcess )
+                {
+                    [void][System.Windows.MessageBox]::Show( ( "No process-exit event was found for PID {0} ({1}), but a process with that id matching the same executable, command line and parent is still running - showing its live details." -f $procId , $label ) , 'Process exit lookup' )
+                    Show-LiveProcessDetails -proc $runningProc -ownerWindow $ownerWindow
+                    return
+                }
+
+                [void][System.Windows.MessageBox]::Show( ( "No process-exit event was found for PID {0} ({1}). A process with that id is running now but looks different ({2}), so the pid has most likely been reused since." -f $procId , $label , ( $mismatch -join ', ' ) ) , 'Process exit lookup' )
+                return
+            }
+        }
+
+        [string]$afterPhrase = if( $after -ne [datetime]::MinValue ) { ' after ' + ( Get-Date -Date $after -Format G ) } else { '' }
+        if( $searchError )
+        {
+            [void][System.Windows.MessageBox]::Show( ( "Could not search the event log for the exit of PID {0} ({1}):`n`n{2}" -f $procId , $label , $searchError ) , 'Process exit lookup' )
+        }
+        else
+        {
+            [void][System.Windows.MessageBox]::Show( ( "No process-exit (event 4689) was found for PID {0} ({1}){2}, and no process with that id is running now.`n`nProcess termination auditing may not be enabled, or the event has rolled out of the log." -f $procId , $label , $afterPhrase ) , 'Process exit lookup' )
+        }
+        return
+    }
+
+    [string]$exitCodeText = [string]$exitEvent.Properties[ 4 ].Value
+    [int]$exitCode = 0
+    if( [int]::TryParse( [string]$exitEvent.Properties[ 4 ].Value , [ref]$exitCode ) ) { $exitCodeText = '0x{0:x}' -f $exitCode }
+
+    $details = [System.Collections.Generic.List[object]]::new()
+    $addRow = { param( $property , $value ) $details.Add( [pscustomobject]@{ Property = $property ; Value = $(if( $null -ne $value ) { [string]$value } else { '' }) } ) }
+    & $addRow 'Found in event log' 'Yes (event 4689)'
+    & $addRow 'Name'       ( [System.IO.Path]::GetFileName( [string]$exitEvent.Properties[ 6 ].Value ) )
+    & $addRow 'PID'        $exitEvent.Properties[ 5 ].Value
+    & $addRow 'Exit time'  ( Get-Date -Date $exitEvent.TimeCreated -Format G )
+    & $addRow 'Exit Code'  $exitCodeText
+    & $addRow 'Exited as'  ( '{0}\{1}' -f $exitEvent.Properties[ 2 ].Value , $exitEvent.Properties[ 1 ].Value )
+    & $addRow 'Logon Id'   $exitEvent.Properties[ 3 ].Value
+    & $addRow 'Image path' $exitEvent.Properties[ 6 ].Value
+    & $addRow 'Event record Id' $exitEvent.RecordId
+    & $addRow 'Computer'   $exitEvent.MachineName
+
+    $exitNode = [pscustomobject]@{
+        Name    = [System.IO.Path]::GetFileName( [string]$exitEvent.Properties[ 6 ].Value )
+        Pid     = [string]$exitEvent.Properties[ 5 ].Value
+        Details = @( $details )
+    }
+    Show-ProcessDetails -node $exitNode -owner $ownerWindow
+}
+
+## Look up a pid on the local machine and, if a process with that id is running now, show its live details (start time,
+## owner, command line, and whether it is hosting a service) in a details dialog. Used by the parent process menu items.
+## If the pid is no longer running, offer to search the event log for its process-exit (after $afterText) instead.
+function Show-RunningProcessDetails( $targetPid , $label , $computer , $ownerWindow , $exeName , $afterText )
+{
+    [int]$procId = 0
+    if( -not [int]::TryParse( [string]$targetPid , [ref]$procId ) -or $procId -le 0 )
+    {
+        [void][System.Windows.MessageBox]::Show( ( 'There is no valid process id for {0}' -f $label ) , 'Process lookup' )
+        return
+    }
+
+    ## the live check can only query this computer, so refuse it for events collected from a different one
+    if( $computer -and $computer -ne $env:COMPUTERNAME -and $computer -ne '.' )
+    {
+        [void][System.Windows.MessageBox]::Show( ( "These events are from {0}.`nA live check can only be run on this computer ({1})." -f $computer , $env:COMPUTERNAME ) , 'Process lookup' )
+        return
+    }
+
+    $proc = Get-Process -Id $procId -ErrorAction SilentlyContinue
+    if( -not $proc )
+    {
+        $answer = [System.Windows.MessageBox]::Show(
+            ( "PID {0} ({1}) is not running now.`nIt has exited, or the pid has since been reused.`n`nSearch the event log for its process-exit event?" -f $procId , $label ) ,
+            'Process lookup' , [System.Windows.MessageBoxButton]::YesNo , [System.Windows.MessageBoxImage]::Question )
+        if( $answer -eq [System.Windows.MessageBoxResult]::Yes )
+        {
+            Show-ProcessExitFromLog -targetPid $procId -exeName $exeName -afterText $afterText -computer $computer -label $label -ownerWindow $ownerWindow
+        }
+        return
+    }
+
+    Show-LiveProcessDetails -proc $proc -ownerWindow $ownerWindow
+}
+
+## (Re)build the right-click menu for the details grid from the property row that is selected, returning $true if it added
+## any items. NewProcessName / ParentProcessName get Show in Explorer; ParentProcessName / ProcessId get a check of whether
+## the parent process (that parent pid) is still running (and, if not, an offer to find its exit in the event log);
+## NewProcessName also gets a find-its-own-exit-in-the-event-log option. The node is read from the grid's Tag and each item
+## carries what it needs on its own Tag, so no closure over caller locals is needed.
+function Build-ProcessDetailMenu( $grid )
+{
+    $menu = $grid.ContextMenu
+    $menu.Items.Clear()
+    $row = $grid.SelectedItem
+    if( -not $row )
+    {
+        return $false
+    }
+    $rowNode     = $grid.Tag
+    $ownerWindow = [System.Windows.Window]::GetWindow( $grid )
+    [string]$property = [string]$row.Property
+    [bool]$added = $false
+
+    if( $property -eq 'NewProcessName' -or $property -eq 'ParentProcessName' )
+    {
+        $explorerItem = New-Object System.Windows.Controls.MenuItem
+        $explorerItem.Header = 'Show in Explorer'
+        $explorerItem.Tag = [string]$row.Value
+        $explorerItem.add_Click( { param( $a , $b ) Show-InExplorer -path ([string]$a.Tag) } )
+        [void]$menu.Items.Add( $explorerItem )
+        $added = $true
+    }
+
+    [string]$startText = Get-DetailValue -node $rowNode -name 'Start'
+    [string]$computer  = Get-DetailValue -node $rowNode -name 'Computer'
+
+    if( $property -eq 'ParentProcessName' -or $property -eq 'ProcessId' )
+    {
+        $parentPid  = Get-DetailValue -node $rowNode -name 'ProcessId'
+        $parentName = Get-DetailValue -node $rowNode -name 'ParentProcessName'
+        ## checks whether the parent pid is running now; if it is not, it offers to find the parent's exit (4689) in the
+        ## event log at or after this (child) process's start time, matching the parent pid and exe
+        $checkItem = New-Object System.Windows.Controls.MenuItem
+        $checkItem.Header = "Check if parent is still running (PID $parentPid)"
+        $checkItem.Tag = [pscustomobject]@{ Pid = $parentPid ; Label = $parentName ; ExeName = $parentName ; After = $startText ; Computer = $computer ; Owner = $ownerWindow }
+        $checkItem.add_Click( { param( $a , $b ) $info = $a.Tag ; Show-RunningProcessDetails -targetPid $info.Pid -label $info.Label -computer $info.Computer -ownerWindow $info.Owner -exeName $info.ExeName -afterText $info.After } )
+        [void]$menu.Items.Add( $checkItem )
+        $added = $true
+    }
+
+    if( $property -eq 'NewProcessName' )
+    {
+        ## find this process's own termination (4689) in the event log - useful when it exited outside the queried window
+        $ownPid  = Get-DetailValue -node $rowNode -name 'NewProcessId'
+        $ownName = Get-DetailValue -node $rowNode -name 'NewProcessName'
+        [string]$ownLeaf = try { [System.IO.Path]::GetFileName( $ownName ) } catch { $ownName }
+        $exitItem = New-Object System.Windows.Controls.MenuItem
+        $exitItem.Header = "Find process exit in event log (PID $ownPid)"
+        $exitItem.Tag = [pscustomobject]@{ Pid = $ownPid ; ExeName = $ownName ; Label = $ownLeaf ; After = $startText ; Computer = $computer ; Owner = $ownerWindow ; CommandLine = ( Get-DetailValue -node $rowNode -name 'CommandLine' ) ; ParentPid = ( Get-DetailValue -node $rowNode -name 'ProcessId' ) }
+        $exitItem.add_Click( { param( $a , $b ) $info = $a.Tag ; Show-ProcessExitFromLog -targetPid $info.Pid -exeName $info.ExeName -afterText $info.After -computer $info.Computer -label $info.Label -ownerWindow $info.Owner -expectedCommandLine $info.CommandLine -expectedParentPid $info.ParentPid } )
+        [void]$menu.Items.Add( $exitItem )
+        $added = $true
+    }
+
+    $added
+}
+
+## Build and show the details dialog for one process node - all of its properties as a copyable name/value grid
+function Show-ProcessDetails( $node , $owner )
+{
+    $detailXaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Process details" Height="620" Width="780" WindowStartupLocation="CenterOwner"
+        Background="{DynamicResource WinBg}" TextElement.Foreground="{DynamicResource Fg}">
+  <Window.Resources>
+$themeXaml
+  </Window.Resources>
+  <DockPanel Margin="8">
+    <TextBlock x:Name="DetailHeader" DockPanel.Dock="Top" FontWeight="Bold" Margin="0,0,0,6" TextWrapping="Wrap"/>
+    <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,6,0,0">
+      <Button x:Name="CopyButton" Padding="16,3" Margin="0,0,8,0" Content="Copy JSON"/>
+      <Button x:Name="CloseButton" Padding="16,3" Content="Close" IsCancel="True"/>
+    </StackPanel>
+    <DataGrid x:Name="DetailGrid" IsReadOnly="True" AutoGenerateColumns="False" HeadersVisibility="Column"
+              CanUserAddRows="False" GridLinesVisibility="Horizontal" ClipboardCopyMode="IncludeHeader"
+              FontFamily="Consolas" VerticalScrollBarVisibility="Auto"
+              Background="{DynamicResource WinBg}" Foreground="{DynamicResource Fg}" BorderBrush="{DynamicResource PanelBorder}"
+              RowBackground="{DynamicResource WinBg}" AlternatingRowBackground="{DynamicResource AltRowBg}" HorizontalGridLinesBrush="{DynamicResource GridLine}">
+      <DataGrid.Columns>
+        <DataGridTextColumn Header="Property" Binding="{Binding Property}" Width="200"/>
+        <DataGridTextColumn Header="Value" Binding="{Binding Value}" Width="*">
+          <DataGridTextColumn.ElementStyle>
+            <Style TargetType="TextBlock"><Setter Property="TextWrapping" Value="Wrap"/></Style>
+          </DataGridTextColumn.ElementStyle>
+        </DataGridTextColumn>
+      </DataGrid.Columns>
+    </DataGrid>
+  </DockPanel>
+</Window>
+"@
+    $detailWindow = [System.Windows.Markup.XamlReader]::Parse( $detailXaml )
+    Set-WindowTheme -win $detailWindow -dark $script:darkMode
+    $detailWindow.Owner = $owner
+    $detailWindow.Title = "Process details - $($node.Name) ($($node.Pid))"
+    $detailWindow.FindName( 'DetailHeader' ).Text = "$($node.Name)   (pid $($node.Pid))"
+    $detailWindow.FindName( 'DetailGrid' ).ItemsSource = $node.Details
+
+    ## Size the window to the number of detail rows so they all fit without scrolling / manual resizing, capped to the
+    ## screen work area (the grid keeps its scrollbar for the rare case the rows still overflow, e.g. long wrapped values).
+    [int]$rowCount    = @( $node.Details ).Count
+    [double]$estimate = 150 + ( $rowCount * 22 )          ## header + buttons + margins, plus ~22px per row
+    [double]$maxHeight = [System.Windows.SystemParameters]::WorkArea.Height - 60
+    $detailWindow.Height = [math]::Max( 300 , [math]::Min( $estimate , $maxHeight ) )
+
+    ## pre-build the JSON of all properties and hang it off the Copy button so the click handler needs no closure
+    $copyButton = $detailWindow.FindName( 'CopyButton' )
+    $copyButton.Tag = ( Get-NodeJson $node )
+    $copyButton.add_Click( {
+        param( $s , $e )
+        try
+        {
+            [System.Windows.Clipboard]::SetText( [string]$s.Tag )
+            Set-ButtonFlash -button $s -message 'Copied!' -original 'Copy JSON'
+        }
+        catch
+        {
+            Set-ButtonFlash -button $s -message 'Copy failed' -original 'Copy JSON'
+        }
+    } )
+
+    $detailWindow.FindName( 'CloseButton' ).add_Click( { param( $s , $e ) ([System.Windows.Window]::GetWindow( $s )).Close() } )
+
+    ## Right-click menu on the detail rows. The node is stashed on the grid's Tag and each menu item carries what it needs
+    ## on its own Tag, so the handlers need no closure over this function's locals. The menu is built as it opens so the
+    ## items offered depend on which property row was clicked:
+    ##   NewProcessName / ParentProcessName -> Show in Explorer (selects the exe)
+    ##   ParentProcessName / ProcessId      -> check if the parent process (that parent pid) is still running and show its live details
+    $detailGrid = $detailWindow.FindName( 'DetailGrid' )
+    $detailGrid.Tag = $node
+
+    ## right-click selects the row under the cursor first so the menu acts on it
+    $detailGrid.add_PreviewMouseRightButtonDown( {
+        param( $s , $e )
+        $dep = $e.OriginalSource -as [System.Windows.DependencyObject]
+        while( $dep -and $dep -isnot [System.Windows.Controls.DataGridRow] )
+        {
+            $dep = [System.Windows.Media.VisualTreeHelper]::GetParent( $dep )
+        }
+        if( $dep -is [System.Windows.Controls.DataGridRow] )
+        {
+            $dep.IsSelected = $true
+            $s.SelectedItem = $dep.Item
+        }
+    } )
+
+    $detailMenu = New-Object System.Windows.Controls.ContextMenu
+    $detailGrid.ContextMenu = $detailMenu
+    ## the menu is (re)built from the clicked row as it opens; a row with no actions suppresses the (empty) menu
+    $detailGrid.add_ContextMenuOpening( { param( $s , $e ) if( -not ( Build-ProcessDetailMenu -grid $s ) ) { $e.Handled = $true } } )
+
+    [void]$detailWindow.ShowDialog()
+}
+
+$window = [System.Windows.Markup.XamlReader]::Parse( $xaml )
+Set-WindowTheme -win $window -dark $script:darkMode
+$window.FindName( 'Header' ).Text = $headerText
+$tree = $window.FindName( 'Tree' )
+$tree.ItemsSource = $rootNodes
+
+## Double-click a process row to show all of its information. Handle the preview event and mark it handled so the
+## click does not also expand/collapse the tree node.
+$doubleClickHandler = [System.Windows.Input.MouseButtonEventHandler]{
+    param( $s , $e )
+    $node = $s.SelectedItem
+    if( $node )
+    {
+        $e.Handled = $true
+        Show-ProcessDetails -node $node -owner $window
+    }
+}
+$tree.AddHandler( [System.Windows.Controls.Control]::PreviewMouseDoubleClickEvent , $doubleClickHandler )
+
+## Copy button on the main window - copies the selected process's full detail set (all properties) as JSON, the same
+## as the Copy JSON button on the details dialog, not just the columns shown in the tree.
+$copyJsonButton = $window.FindName( 'CopyJsonButton' )
+$copyJsonButton.add_Click( { param( $s , $e ) Invoke-CopySelected -tree $tree -button $s } )
+
+## Save all - writes the whole tree (relationships, bars and every detail row) to a JSON file that -loadFile can reload
+$saveAllButton = $window.FindName( 'SaveAllButton' )
+$saveAllButton.add_Click( {
+    param( $s , $e )
+    $dialog = New-Object Microsoft.Win32.SaveFileDialog
+    $dialog.Title      = 'Save process tree'
+    $dialog.Filter     = 'Process tree (*.json)|*.json|All files (*.*)|*.*'
+    $dialog.DefaultExt = '.json'
+    $dialog.FileName   = 'process tree.json'
+    if( $dialog.ShowDialog() -eq $true )
+    {
+        try
+        {
+            $saved = [ordered]@{
+                Format     = 'GetProcessDurations.TreeWindow'
+                Version    = 1
+                SavedAt    = ( Get-Date ).ToString( 'o' )
+                Title      = [string]$window.Title
+                HeaderText = [string]$headerText
+                Nodes      = @( ForEach( $root in $rootNodes ) { Convert-NodeForSave -node $root } )
+            }
+            $saved | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $dialog.FileName -Encoding UTF8
+            Set-ButtonFlash -button $s -message 'Saved!' -original 'Save all...'
+        }
+        catch
+        {
+            Set-ButtonFlash -button $s -message 'Save failed' -original 'Save all...'
+        }
+    }
+} )
+
+## Buy Me A Coffee button - sets its icon and opens the author's page when clicked
+$coffeeImage = $window.FindName( 'CoffeeImage' )
+if( $coffeeImage )
+{
+    try { $coffeeImage.Source = Convert-Base64ToImageSource -base64 $buyMeACoffee } catch {}
+}
+$coffeeButton = $window.FindName( 'CoffeeButton' )
+if( $coffeeButton )
+{
+    $coffeeButton.add_Click( {
+        param( $s , $e )
+        $e.Handled = $true
+        try { Start-Process -FilePath 'https://www.buymeacoffee.com/guyrleech' -Verb Open } catch {}
+    } )
+}
+
+## Ctrl+C on the main window does the same as the Copy button - copy the selected process's full details as JSON
+$window.add_PreviewKeyDown( {
+    param( $s , $e )
+    if( $e.Key -eq [System.Windows.Input.Key]::C -and ( [System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Control ) )
+    {
+        $e.Handled = $true
+        Invoke-CopySelected -tree $tree -button $copyJsonButton
+    }
+} )
+
+## Right-click selects the row under the cursor first, so the context menu acts on the process that was clicked
+$tree.add_PreviewMouseRightButtonDown( {
+    param( $s , $e )
+    $dep = $e.OriginalSource -as [System.Windows.DependencyObject]
+    while( $dep -and $dep -isnot [System.Windows.Controls.TreeViewItem] )
+    {
+        $dep = [System.Windows.Media.VisualTreeHelper]::GetParent( $dep )
+    }
+    if( $dep -is [System.Windows.Controls.TreeViewItem] )
+    {
+        $dep.IsSelected = $true
+    }
+} )
+
+## Right-click context menu on the tree: Details (same as double-clicking the process) and Copy as JSON (same as Ctrl+C / the Copy button)
+$contextMenu = New-Object System.Windows.Controls.ContextMenu
+$menuDetails = New-Object System.Windows.Controls.MenuItem
+$menuDetails.Header = 'Details...'
+$menuDetails.add_Click( {
+    param( $s , $e )
+    $node = $tree.SelectedItem
+    if( $node ) { Show-ProcessDetails -node $node -owner $window }
+} )
+$menuCopy = New-Object System.Windows.Controls.MenuItem
+$menuCopy.Header = 'Copy as JSON'
+$menuCopy.add_Click( { param( $s , $e ) Invoke-CopySelected -tree $tree -button $copyJsonButton } )
+[void]$contextMenu.Items.Add( $menuDetails )
+[void]$contextMenu.Items.Add( $menuCopy )
+$tree.ContextMenu = $contextMenu
+
+## Per column filter boxes. Each box maps to one node property; typing in any of them rebuilds the tree to the matching
+## rows (and the ancestors of matches). The pscustomobject nodes do not raise change notifications, so we re-filter by
+## resetting ItemsSource rather than per-node visibility binding.
+$filterBoxes = @(
+    [pscustomobject]@{ Box = $window.FindName( 'Filter0' ) ; Prop = 'Name' }
+    [pscustomobject]@{ Box = $window.FindName( 'Filter1' ) ; Prop = 'Pid' }
+    [pscustomobject]@{ Box = $window.FindName( 'Filter2' ) ; Prop = 'User' }
+    [pscustomobject]@{ Box = $window.FindName( 'Filter3' ) ; Prop = 'StartText' }
+    [pscustomobject]@{ Box = $window.FindName( 'Filter4' ) ; Prop = 'EndText' }
+    [pscustomobject]@{ Box = $window.FindName( 'Filter5' ) ; Prop = 'DurationText' }
+    [pscustomobject]@{ Box = $window.FindName( 'Filter6' ) ; Prop = 'ExitText' }
+)
+
+function Invoke-TreeFilter
+{
+    ## Each non-empty box is treated as a case-insensitive regular expression. A box whose pattern is not valid regex
+    ## (e.g. half-typed) is ignored for filtering and tinted red, rather than throwing or emptying the tree.
+    $normalBrush  = $window.Resources[ 'TextBoxBg' ]   ## theme-aware so the boxes stay readable in dark mode
+    $invalidBrush = $window.Resources[ 'InvalidBg' ]
+    [array]$filters = @( ForEach( $filterBox in $filterBoxes )
+    {
+        $text = $filterBox.Box.Text
+        if( [string]::IsNullOrWhiteSpace( $text ) )
+        {
+            $filterBox.Box.Background = $normalBrush
+        }
+        else
+        {
+            try
+            {
+                $null = [regex]::new( $text )   ## validate the pattern
+                $filterBox.Box.Background = $normalBrush
+                [pscustomobject]@{ Prop = $filterBox.Prop ; Text = $text }
+            }
+            catch
+            {
+                $filterBox.Box.Background = $invalidBrush   ## invalid regex - flag and skip
+            }
+        }
+    } )
+
+    if( $filters.Count -eq 0 )
+    {
+        $tree.ItemsSource = $rootNodes          ## no (valid) filters -> show the full tree
+    }
+    else
+    {
+        $tree.ItemsSource = Select-FilteredNodes -nodes $rootNodes -filters $filters
+    }
+}
+
+ForEach( $filterBox in $filterBoxes )
+{
+    $filterBox.Box.add_TextChanged( { param( $s , $e ) Invoke-TreeFilter } )
+}
+
+$clearFilterButton = $window.FindName( 'ClearFilter' )
+$clearFilterButton.add_Click( {
+    param( $s , $e )
+    ForEach( $filterBox in $filterBoxes ) { $filterBox.Box.Text = '' }   ## each clear raises TextChanged -> Invoke-TreeFilter restores the full tree
+} )
+
+## Dark mode toggle - swaps the theme brushes on the live window (details dialogs opened afterwards follow the same state)
+## and persists the choice to HKCU. The box starts in the remembered state; setting IsChecked here does not raise Click.
+$darkToggle = $window.FindName( 'DarkToggle' )
+$darkToggle.IsChecked = $script:darkMode
+$darkToggle.add_Click( {
+    param( $s , $e )
+    $script:darkMode = [bool]$s.IsChecked
+    Set-WindowTheme -win $window -dark $script:darkMode
+    Set-DarkModePreference -dark $script:darkMode   ## remember the choice for next time
+    Invoke-TreeFilter   ## re-apply the theme-aware background to any filter boxes that have a hard-set colour
+} )
+
+[void]$window.ShowDialog()
+'@
+
+    $runspace = [runspacefactory]::CreateRunspace()
+    $runspace.ApartmentState = [System.Threading.ApartmentState]::STA
+    $runspace.ThreadOptions  = [System.Management.Automation.Runspaces.PSThreadOptions]::ReuseThread
+    $runspace.Open()
+    try
+    {
+        $powershell = [powershell]::Create()
+        $powershell.Runspace = $runspace
+        [void]$powershell.AddScript( $uiScript ).AddArgument( $xaml ).AddArgument( $headerText ).AddArgument( $rootNodes ).AddArgument( $themeXaml )
+        [void]$powershell.Invoke()
+        if( $powershell.Streams.Error.Count )
+        {
+            ForEach( $uiError in $powershell.Streams.Error )
+            {
+                Write-Warning "Process tree window: $uiError"
+            }
+        }
+    }
+    finally
+    {
+        if( $powershell ) { $powershell.Dispose() }
+        $runspace.Close()
+        $runspace.Dispose()
     }
 }
 
@@ -565,7 +2214,331 @@ function Foreach-ObjectFast
   }
 }
 
+## Shown when the script is run with no parameters: a WPF options dialog that lets the common parameters be chosen and
+## returns them as a hashtable that the script is then re-run with. Runs on its own STA runspace (like the tree window) so
+## it works whatever apartment the script was started in.
+function Show-LauncherWindow
+{
+    try
+    {
+        Add-Type -AssemblyName PresentationFramework , PresentationCore , WindowsBase -ErrorAction Stop
+    }
+    catch
+    {
+        Write-Warning "Unable to load WPF for the options window - $_. Pass parameters on the command line instead."
+        return $null
+    }
+
+    [string]$launcherCoffee = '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'
+
+    [string]$launcherXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Get Process Durations" Width="700" Height="800" MinWidth="560" MinHeight="520" WindowStartupLocation="CenterScreen">
+  <DockPanel Margin="10">
+    <TextBlock DockPanel.Dock="Top" Text="Choose what to show, then click Run." FontWeight="Bold" Margin="0,0,0,8"/>
+    <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,0" LastChildFill="False">
+      <Button x:Name="CoffeeButton" DockPanel.Dock="Left" Cursor="Hand" ToolTip="Buy me a coffee!" Height="30" Padding="4,2">
+        <Viewbox Stretch="Uniform"><Image x:Name="CoffeeImage" Stretch="Fill"/></Viewbox>
+      </Button>
+      <Button x:Name="CancelButton" DockPanel.Dock="Right" Content="Cancel" Width="90" Height="30" Margin="8,0,0,0" IsCancel="True"/>
+      <Button x:Name="RunButton" DockPanel.Dock="Right" Content="Run" Width="120" Height="30" IsDefault="True"/>
+    </DockPanel>
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+      <StackPanel>
+        <GroupBox Header="Time range" Margin="0,0,0,8" Padding="8">
+          <StackPanel>
+            <RadioButton x:Name="RbAll" GroupName="Time" Content="All processes (from the first event in the log)" Margin="0,3"/>
+            <RadioButton x:Name="RbSinceBoot" GroupName="Time" Content="Since the last boot" Margin="0,3"/>
+            <StackPanel Orientation="Horizontal" Margin="0,3">
+              <RadioButton x:Name="RbLast" GroupName="Time" Content="Last" VerticalAlignment="Center"/>
+              <TextBox x:Name="TxtLastValue" Width="60" Margin="8,0,6,0" Text="1"/>
+              <ComboBox x:Name="CmbLastUnit" Width="110" SelectedIndex="2">
+                <ComboBoxItem Content="Seconds"/>
+                <ComboBoxItem Content="Minutes"/>
+                <ComboBoxItem Content="Hours"/>
+                <ComboBoxItem Content="Days"/>
+                <ComboBoxItem Content="Weeks"/>
+              </ComboBox>
+            </StackPanel>
+            <StackPanel Orientation="Horizontal" Margin="0,3">
+              <RadioButton x:Name="RbBetween" GroupName="Time" Content="Between" VerticalAlignment="Center" IsChecked="True"/>
+              <DatePicker x:Name="DpStart" Width="120" Margin="8,0,4,0"/>
+              <TextBox x:Name="TxtStartTime" Width="80" Text="00:00:00" VerticalAlignment="Center"/>
+              <TextBlock Text="  and  " VerticalAlignment="Center"/>
+              <DatePicker x:Name="DpEnd" Width="120" Margin="4,0,4,0"/>
+              <TextBox x:Name="TxtEndTime" Width="80" VerticalAlignment="Center"/>
+            </StackPanel>
+            <StackPanel Orientation="Horizontal" Margin="0,3">
+              <RadioButton x:Name="RbLoad" GroupName="Time" Content="Load saved JSON" VerticalAlignment="Center"/>
+              <TextBox x:Name="TxtLoadFile" Width="300" Margin="8,0,6,0"/>
+              <Button x:Name="BrowseLoadButton" Content="Browse..." Padding="8,1"/>
+            </StackPanel>
+          </StackPanel>
+        </GroupBox>
+
+        <GroupBox Header="Output" Margin="0,0,0,8" Padding="8">
+          <StackPanel>
+            <RadioButton x:Name="RbTreeWindow" GroupName="Output" Content="Process tree window (graphical)" IsChecked="True" Margin="0,3"/>
+            <RadioButton x:Name="RbTreeView" GroupName="Output" Content="Process tree (console text)" Margin="0,3"/>
+            <RadioButton x:Name="RbSummary" GroupName="Output" Content="Summary by executable" Margin="0,3"/>
+            <RadioButton x:Name="RbGrid" GroupName="Output" Content="Table / grid view" Margin="0,3"/>
+          </StackPanel>
+        </GroupBox>
+
+        <GroupBox Header="Filters (comma separated where more than one)" Margin="0,0,0,8" Padding="8">
+          <Grid>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="160"/>
+              <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+            <TextBlock Grid.Row="0" Grid.Column="0" Text="Computers" VerticalAlignment="Center" Margin="0,3"/>
+            <TextBox   Grid.Row="0" Grid.Column="1" x:Name="TxtComputers" Margin="0,3"/>
+            <TextBlock Grid.Row="1" Grid.Column="0" Text="Process names (include)" VerticalAlignment="Center" Margin="0,3"/>
+            <TextBox   Grid.Row="1" Grid.Column="1" x:Name="TxtProcessNames" Margin="0,3"/>
+            <TextBlock Grid.Row="2" Grid.Column="0" Text="Process names (exclude)" VerticalAlignment="Center" Margin="0,3"/>
+            <TextBox   Grid.Row="2" Grid.Column="1" x:Name="TxtNotProcessNames" Margin="0,3"/>
+            <TextBlock Grid.Row="3" Grid.Column="0" Text="Parent names" VerticalAlignment="Center" Margin="0,3"/>
+            <TextBox   Grid.Row="3" Grid.Column="1" x:Name="TxtParents" Margin="0,3"/>
+            <TextBlock Grid.Row="4" Grid.Column="0" Text="PIDs" VerticalAlignment="Center" Margin="0,3"/>
+            <TextBox   Grid.Row="4" Grid.Column="1" x:Name="TxtPids" Margin="0,3"/>
+            <TextBlock Grid.Row="5" Grid.Column="0" Text="User name" VerticalAlignment="Center" Margin="0,3"/>
+            <TextBox   Grid.Row="5" Grid.Column="1" x:Name="TxtUsername" Margin="0,3"/>
+            <TextBlock Grid.Row="6" Grid.Column="0" Text="Output file (CSV)" VerticalAlignment="Center" Margin="0,3"/>
+            <StackPanel Grid.Row="6" Grid.Column="1" Orientation="Horizontal" Margin="0,3">
+              <TextBox x:Name="TxtOutputFile" Width="300"/>
+              <Button x:Name="BrowseOutputButton" Content="Browse..." Padding="8,1" Margin="6,0,0,0"/>
+            </StackPanel>
+          </Grid>
+        </GroupBox>
+
+        <GroupBox Header="Options" Padding="8">
+          <WrapPanel>
+            <CheckBox x:Name="ChkNoStop"         Content="No process-exit events"            Width="300" Margin="0,4"/>
+            <CheckBox x:Name="ChkNoFileInfo"     Content="No executable file info"           Width="300" Margin="0,4"/>
+            <CheckBox x:Name="ChkExcludeSystem"  Content="Exclude the system account"        Width="300" Margin="0,4"/>
+            <CheckBox x:Name="ChkNotSigned"      Content="Only unsigned executables"         Width="300" Margin="0,4"/>
+            <CheckBox x:Name="ChkCrashes"        Content="Detect crashes"                    Width="300" Margin="0,4"/>
+            <CheckBox x:Name="ChkElevated"       Content="Only elevated processes"           Width="300" Margin="0,4"/>
+            <CheckBox x:Name="ChkAllTerminations" Content="Terminations outside the window"  Width="300" Margin="0,4"/>
+            <CheckBox x:Name="ChkLogonTimes"     Content="Include logon times"               Width="300" Margin="0,4"/>
+            <CheckBox x:Name="ChkBootTimes"      Content="Include boot times"                Width="300" Margin="0,4"/>
+            <CheckBox x:Name="ChkNoGridview"     Content="No grid view (text output)"        Width="300" Margin="0,4"/>
+          </WrapPanel>
+        </GroupBox>
+      </StackPanel>
+    </ScrollViewer>
+  </DockPanel>
+</Window>
+'@
+
+    [string]$launcherScript = @'
+param( $xaml , $coffeeBase64 )
+Add-Type -AssemblyName PresentationFramework , PresentationCore , WindowsBase , System.Xaml
+
+function Convert-Base64ToImageSource( $base64 )
+{
+    try
+    {
+        $bytes  = [Convert]::FromBase64String( $base64 )
+        $stream = New-Object System.IO.MemoryStream( , $bytes )
+        $image  = New-Object System.Windows.Media.Imaging.BitmapImage
+        $image.BeginInit() ; $image.StreamSource = $stream ; $image.CacheOption = 'OnLoad' ; $image.EndInit() ; $image.Freeze()
+        $image
+    }
+    catch { $null }
+}
+
+function Split-List( $text )
+{
+    , @( [string]$text -split '[,;]' | ForEach-Object { $_.Trim() } | Where-Object { $_ } )
+}
+
+$window = [System.Windows.Markup.XamlReader]::Parse( $xaml )
+
+## sensible defaults that depend on "now" (set in code so the XAML can stay static)
+$window.FindName( 'DpStart' ).SelectedDate = ( Get-Date ).Date
+$window.FindName( 'DpEnd'   ).SelectedDate = ( Get-Date ).Date
+$window.FindName( 'TxtEndTime' ).Text      = ( Get-Date -Format 'HH:mm:ss' )
+$window.FindName( 'TxtComputers' ).Text    = $env:COMPUTERNAME
+
+$coffeeImage = $window.FindName( 'CoffeeImage' )
+if( $coffeeImage ) { $img = Convert-Base64ToImageSource -base64 $coffeeBase64 ; if( $img ) { $coffeeImage.Source = $img } }
+$window.FindName( 'CoffeeButton' ).add_Click( { param( $s , $e ) $e.Handled = $true ; try { Start-Process -FilePath 'https://www.buymeacoffee.com/guyrleech' -Verb Open } catch {} } )
+
+$window.FindName( 'BrowseLoadButton' ).add_Click( {
+    param( $s , $e )
+    $dialog = New-Object Microsoft.Win32.OpenFileDialog
+    $dialog.Title = 'Open a saved process tree' ; $dialog.Filter = 'Process tree (*.json)|*.json|All files (*.*)|*.*'
+    if( $dialog.ShowDialog() -eq $true ) { $window.FindName( 'TxtLoadFile' ).Text = $dialog.FileName ; $window.FindName( 'RbLoad' ).IsChecked = $true }
+} )
+$window.FindName( 'BrowseOutputButton' ).add_Click( {
+    param( $s , $e )
+    $dialog = New-Object Microsoft.Win32.SaveFileDialog
+    $dialog.Title = 'Save results to' ; $dialog.Filter = 'CSV (*.csv)|*.csv|All files (*.*)|*.*' ; $dialog.DefaultExt = '.csv'
+    if( $dialog.ShowDialog() -eq $true ) { $window.FindName( 'TxtOutputFile' ).Text = $dialog.FileName }
+} )
+
+$window.FindName( 'RunButton' ).add_Click( {
+    param( $s , $e )
+    $r = @{}
+
+    ## time range
+    if(     $window.FindName( 'RbSinceBoot' ).IsChecked ) { $r.sinceBoot = $true }
+    elseif( $window.FindName( 'RbLast' ).IsChecked )
+    {
+        [string]$value = $window.FindName( 'TxtLastValue' ).Text.Trim()
+        if( $value )
+        {
+            $units = @( 's' , 'm' , 'h' , 'd' , 'w' )
+            [int]$idx = [math]::Max( 0 , $window.FindName( 'CmbLastUnit' ).SelectedIndex )
+            $r.last = $value + $units[ $idx ]
+        }
+    }
+    elseif( $window.FindName( 'RbBetween' ).IsChecked )
+    {
+        $sd = $window.FindName( 'DpStart' ).SelectedDate ; $ed = $window.FindName( 'DpEnd' ).SelectedDate
+        [string]$st = $window.FindName( 'TxtStartTime' ).Text.Trim() ; if( -not $st ) { $st = '00:00:00' }
+        [string]$et = $window.FindName( 'TxtEndTime' ).Text.Trim()   ; if( -not $et ) { $et = '23:59:59' }
+        if( $sd ) { $r.start = ( '{0} {1}' -f $sd.ToString( 'yyyy-MM-dd' ) , $st ) }
+        if( $ed ) { $r.end   = ( '{0} {1}' -f $ed.ToString( 'yyyy-MM-dd' ) , $et ) }
+    }
+    elseif( $window.FindName( 'RbLoad' ).IsChecked )
+    {
+        [string]$file = $window.FindName( 'TxtLoadFile' ).Text.Trim()
+        if( -not $file )
+        {
+            [void][System.Windows.MessageBox]::Show( 'Choose a JSON file to load, or pick a different time range option.' , 'Get Process Durations' )
+            return
+        }
+        $r.loadFile = $file
+    }
+    ## "All" adds no time parameter
+
+    ## output mode (grid view is the default, so it adds nothing)
+    if(     $window.FindName( 'RbTreeWindow' ).IsChecked ) { $r.treeWindow = $true }
+    elseif( $window.FindName( 'RbTreeView' ).IsChecked )   { $r.treeView = $true }
+    elseif( $window.FindName( 'RbSummary' ).IsChecked )    { $r.summary = $true }
+
+    ## filters
+    $processNames = Split-List $window.FindName( 'TxtProcessNames' ).Text    ; if( $processNames.Count )    { $r.processNames = $processNames }
+    $notProcess   = Split-List $window.FindName( 'TxtNotProcessNames' ).Text ; if( $notProcess.Count )      { $r.notProcessNames = $notProcess }
+    $parents      = Split-List $window.FindName( 'TxtParents' ).Text         ; if( $parents.Count )         { $r.parents = $parents }
+    $pidList      = Split-List $window.FindName( 'TxtPids' ).Text            ; if( $pidList.Count )         { $r.pids = $pidList }
+    [string]$computersText = $window.FindName( 'TxtComputers' ).Text.Trim()
+    if( $computersText -and $computersText -ne $env:COMPUTERNAME )
+    {
+        $computerList = Split-List $computersText ; if( $computerList.Count ) { $r.computers = $computerList }
+    }
+    [string]$userText = $window.FindName( 'TxtUsername' ).Text.Trim()   ; if( $userText )   { $r.username = $userText }
+    [string]$outText  = $window.FindName( 'TxtOutputFile' ).Text.Trim() ; if( $outText )    { $r.outputFile = $outText }
+
+    ## switches
+    if( $window.FindName( 'ChkNoStop' ).IsChecked )          { $r.noStop = $true }
+    if( $window.FindName( 'ChkNoFileInfo' ).IsChecked )      { $r.noFileInfo = $true }
+    if( $window.FindName( 'ChkExcludeSystem' ).IsChecked )   { $r.excludeSystem = $true }
+    if( $window.FindName( 'ChkNotSigned' ).IsChecked )       { $r.notSigned = $true }
+    if( $window.FindName( 'ChkCrashes' ).IsChecked )         { $r.crashes = $true }
+    if( $window.FindName( 'ChkElevated' ).IsChecked )        { $r.elevated = $true }
+    if( $window.FindName( 'ChkAllTerminations' ).IsChecked ) { $r.allTerminations = $true }
+    if( $window.FindName( 'ChkLogonTimes' ).IsChecked )      { $r.logonTimes = $true }
+    if( $window.FindName( 'ChkBootTimes' ).IsChecked )       { $r.bootTimes = $true }
+    if( $window.FindName( 'ChkNoGridview' ).IsChecked )      { $r.nogridview = $true }
+
+    $window.Tag = $r
+    $window.DialogResult = $true
+    $window.Close()
+} )
+
+[void]$window.ShowDialog()
+if( $window.Tag -is [System.Collections.IDictionary] ) { $window.Tag }
+'@
+
+    $result = $null
+    $launcherRunspace = [runspacefactory]::CreateRunspace()
+    $launcherRunspace.ApartmentState = [System.Threading.ApartmentState]::STA
+    $launcherRunspace.ThreadOptions  = [System.Management.Automation.Runspaces.PSThreadOptions]::ReuseThread
+    $launcherRunspace.Open()
+    try
+    {
+        $launcherPowershell = [powershell]::Create()
+        $launcherPowershell.Runspace = $launcherRunspace
+        [void]$launcherPowershell.AddScript( $launcherScript ).AddArgument( $launcherXaml ).AddArgument( $launcherCoffee )
+        $output = $launcherPowershell.Invoke()
+        ForEach( $item in $output ) { if( $item -is [System.Collections.IDictionary] ) { $result = $item } }
+        if( $launcherPowershell.Streams.Error.Count )
+        {
+            ForEach( $launcherError in $launcherPowershell.Streams.Error ) { Write-Warning "Options window: $launcherError" }
+        }
+    }
+    finally
+    {
+        if( $launcherPowershell ) { $launcherPowershell.Dispose() }
+        $launcherRunspace.Close()
+        $launcherRunspace.Dispose()
+    }
+
+    $result
+}
+
 [datetime]$startTime = Get-Date
+
+## With no parameters at all, show the options window and re-run the script with whatever was chosen (an empty choice -
+## all defaults - simply falls through to the normal default behaviour below).
+if( $PSBoundParameters.Count -eq 0 )
+{
+    $chosenParameters = Show-LauncherWindow
+    if( $null -eq $chosenParameters ) { return }   ## cancelled or closed without running
+    if( $chosenParameters.Count -gt 0 )
+    {
+        [string]$scriptSelf = if( $PSCommandPath ) { $PSCommandPath } else { $MyInvocation.MyCommand.Path }
+        if( $scriptSelf )
+        {
+            & $scriptSelf @chosenParameters        ## re-run with the chosen options
+        }
+        else
+        {
+            Write-Warning 'Cannot determine this script''s path to re-run with the chosen options - run it by full path, or pass the parameters directly.'
+        }
+        return
+    }
+    ## an empty choice (all defaults) falls through to the normal default behaviour below
+}
+
+## Reload a previously saved tree (Save all button) and reproduce the same window - tree, relationships, bars and the
+## per-process details - without querying any event logs.
+if( $PSBoundParameters.ContainsKey( 'loadFile' ) )
+{
+    if( -not ( Test-Path -LiteralPath $loadFile -PathType Leaf ) )
+    {
+        Throw "Saved tree file `"$loadFile`" does not exist"
+    }
+    try
+    {
+        Add-Type -AssemblyName PresentationFramework , PresentationCore , WindowsBase -ErrorAction Stop
+    }
+    catch
+    {
+        Throw "Unable to load WPF to show the saved tree - $_"
+    }
+    $savedTree = Get-Content -LiteralPath $loadFile -Raw | ConvertFrom-Json
+    if( $savedTree.Format -ne 'GetProcessDurations.TreeWindow' )
+    {
+        Throw "`"$loadFile`" is not a process tree file saved by this script"
+    }
+    [array]$savedRootNodes = Build-SavedTreeNodes -savedNodes $savedTree.Nodes
+    Show-ProcessTreeWindow -Processes @() -PrebuiltRootNodes $savedRootNodes -HeaderOverride ([string]$savedTree.HeaderText) -Title ([string]$savedTree.Title)
+    return
+}
 
 if( $enable -and $disable )
 {
@@ -1209,9 +3182,17 @@ if( $notParents -and $notParents.Count -and $notParents[0].IndexOf( ',' ) -ge 0 
                         ## This query has been found to be very slow (45s) on some systems so only call it if we need to use it
                         if( ! $systemAccounts -or ! $systemAccounts.Count )
                         {
-                            Get-CimInstance @remoteParam -ClassName win32_SystemAccount | ForEach-Object `
+                            if( $systemAccountRetries -gt 0 )
                             {
-                                $systemAccounts.Add( $_.SID , $_.Name )
+                                Get-CimInstance @remoteParam -ClassName win32_SystemAccount | ForEach-Object `
+                                {
+                                    $systemAccounts.Add( $_.SID , $_.Name )
+                                }
+                                $systemAccountRetries--
+                            }
+                            else
+                            {
+                                Write-Warning -Message "Retry attempts to get system accounts exhausted"
                             }
                         }
 
@@ -1293,6 +3274,15 @@ if( $notParents -and $notParents.Count -and $notParents[0].IndexOf( ',' ) -ge 0 
                             $started.Add( 'User Name Now' , ( "{0}\{1}" -f $terminate.Properties[2].Value , $terminate.Properties[1].Value ))
                         }
                     }
+                    else
+                    {
+                        $started += @{
+                            'Exit Code' = $null
+                            'End' = $null
+                            'Duration' = $null
+                            'Crashed' = 'Unknown' }
+                    }
+
 
                     if( ! $crashed -and $started.NewProcessName -match '\\werfault\.exe\W\-p\s*(\d+)' )
                     {
@@ -1569,6 +3559,29 @@ elseif( $summary )
         }
     }
 }
+elseif( $treeView -or $treeWindow )
+{
+    $period = Get-TimelinePeriod -Processes $processes -StartEventFilter $startEventFilter
+
+    if( $PSBoundParameters[ 'outputfile' ] )
+    {
+        $processes | Export-Csv -Path $outputFile -NoTypeInformation -NoClobber
+    }
+
+    if( $treeWindow )
+    {
+        Show-ProcessTreeWindow -Processes $processes -PeriodStart $period.Start -PeriodEnd $period.End -Title "$($processes.Count) process starts $status"
+    }
+
+    if( $treeView )
+    {
+        Show-ProcessTree -Processes $processes -PeriodStart $period.Start -PeriodEnd $period.End -TimelineWidth $timelineWidth
+
+        Write-Host ''
+        Write-Host ( '{0} process starts {1}' -f $processes.Count , $status )
+        Write-Host ( 'Legend: {0} block = process lifetime   Green = still running   Cyan = exited   Red = crashed   DarkGray = exit only' -f ([char]0x2588) )
+    }
+}
 else
 {
     $headings = [System.Collections.Generic.List[psobject]]@()
@@ -1594,7 +3607,7 @@ else
     }
     if( ! $noFileInfo )
     {
-        $headings += @( 'Exe Created' , 'Exe Modified' , 'Exe File Owner' , 'Exe Signed' , 'Exe Vendor' , 'Exe Company' )
+        $headings += @( 'Exe Created' , 'Exe Modified' , 'Exe File Owner' , 'Exe Signed' , 'Exe Vendor' , 'Exe Company' , 'Exe File Version' , 'Exe Product Version' )
     }
     if( $logonTimes )
     {
@@ -1614,29 +3627,6 @@ else
     }
     else
     {
-        <#
-        [void][Reflection.Assembly]::LoadWithPartialName('Presentationframework')
-
-        $mainForm = Load-GUI $mainwindowXAML
-
-        if( ! $mainForm )
-        {
-            return
-        }
-
-        [array]$processes = @( Get-CimInstance -ClassName win32_process -ComputerName $machine | Select-Object Name,ProcessId,@{n='Owner';e={Invoke-WmiMethod -InputObject $_ -Name GetOwner | Select -ExpandProperty user}},ParentProcessId,SessionId,
-                                @{n='WorkingSetKB';e={[math]::Round( $_.WorkingSetSize / 1KB)}},@{n='PeakWorkingSetKB';e={$_.PeakWorkingSetSize}},
-                                @{n='PageFileUsageKB';e={$_.PageFileUsage}},@{n='PeakPageFileUsageKB';e={$_.PeakPageFileUsage}},
-                                @{n='IOReadsMB';e={[math]::Round($_.ReadTransferCount/1MB)}},@{n='IOWritesMB';e={[math]::Round($_.WriteTransferCount/1MB)}},
-                                @{n='BasePriority';e={$processPriorities[ [int]$_.Priority ] }},@{n='ProcessorTime';e={[math]::round( ($_.KernelModeTime + $_.UserModeTime) / 10e6 )}},HandleCount,ThreadCount,
-                                @{n='StartTime';e={Get-Date $_.CreationDate -Format G}},CommandLine )
-
-        $mainForm.Title =  "$($processes.Count) processes on $machine"
-        $WPFProcessList.ItemsSource = $processes
-        $WPFProcessList.IsReadOnly = $true
-        $WPFProcessList.CanUserSortColumns = $true
-        #>
-
         [string]$title = "$($processes.Count) process starts $status"
         if( $closest )
         {
@@ -1649,77 +3639,3 @@ else
         }
     }
 }
-
-# SIG # Begin signature block
-# MIINRQYJKoZIhvcNAQcCoIINNjCCDTICAQExCzAJBgUrDgMCGgUAMGkGCisGAQQB
-# gjcCAQSgWzBZMDQGCisGAQQBgjcCAR4wJgIDAQAABBAfzDtgWUsITrck0sYpfvNR
-# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUThH0LsuESX6fs+EMylN85tiF
-# /H+gggqHMIIFMDCCBBigAwIBAgIQBAkYG1/Vu2Z1U0O1b5VQCDANBgkqhkiG9w0B
-# AQsFADBlMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYD
-# VQQLExB3d3cuZGlnaWNlcnQuY29tMSQwIgYDVQQDExtEaWdpQ2VydCBBc3N1cmVk
-# IElEIFJvb3QgQ0EwHhcNMTMxMDIyMTIwMDAwWhcNMjgxMDIyMTIwMDAwWjByMQsw
-# CQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3d3cu
-# ZGlnaWNlcnQuY29tMTEwLwYDVQQDEyhEaWdpQ2VydCBTSEEyIEFzc3VyZWQgSUQg
-# Q29kZSBTaWduaW5nIENBMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA
-# +NOzHH8OEa9ndwfTCzFJGc/Q+0WZsTrbRPV/5aid2zLXcep2nQUut4/6kkPApfmJ
-# 1DcZ17aq8JyGpdglrA55KDp+6dFn08b7KSfH03sjlOSRI5aQd4L5oYQjZhJUM1B0
-# sSgmuyRpwsJS8hRniolF1C2ho+mILCCVrhxKhwjfDPXiTWAYvqrEsq5wMWYzcT6s
-# cKKrzn/pfMuSoeU7MRzP6vIK5Fe7SrXpdOYr/mzLfnQ5Ng2Q7+S1TqSp6moKq4Tz
-# rGdOtcT3jNEgJSPrCGQ+UpbB8g8S9MWOD8Gi6CxR93O8vYWxYoNzQYIH5DiLanMg
-# 0A9kczyen6Yzqf0Z3yWT0QIDAQABo4IBzTCCAckwEgYDVR0TAQH/BAgwBgEB/wIB
-# ADAOBgNVHQ8BAf8EBAMCAYYwEwYDVR0lBAwwCgYIKwYBBQUHAwMweQYIKwYBBQUH
-# AQEEbTBrMCQGCCsGAQUFBzABhhhodHRwOi8vb2NzcC5kaWdpY2VydC5jb20wQwYI
-# KwYBBQUHMAKGN2h0dHA6Ly9jYWNlcnRzLmRpZ2ljZXJ0LmNvbS9EaWdpQ2VydEFz
-# c3VyZWRJRFJvb3RDQS5jcnQwgYEGA1UdHwR6MHgwOqA4oDaGNGh0dHA6Ly9jcmw0
-# LmRpZ2ljZXJ0LmNvbS9EaWdpQ2VydEFzc3VyZWRJRFJvb3RDQS5jcmwwOqA4oDaG
-# NGh0dHA6Ly9jcmwzLmRpZ2ljZXJ0LmNvbS9EaWdpQ2VydEFzc3VyZWRJRFJvb3RD
-# QS5jcmwwTwYDVR0gBEgwRjA4BgpghkgBhv1sAAIEMCowKAYIKwYBBQUHAgEWHGh0
-# dHBzOi8vd3d3LmRpZ2ljZXJ0LmNvbS9DUFMwCgYIYIZIAYb9bAMwHQYDVR0OBBYE
-# FFrEuXsqCqOl6nEDwGD5LfZldQ5YMB8GA1UdIwQYMBaAFEXroq/0ksuCMS1Ri6en
-# IZ3zbcgPMA0GCSqGSIb3DQEBCwUAA4IBAQA+7A1aJLPzItEVyCx8JSl2qB1dHC06
-# GsTvMGHXfgtg/cM9D8Svi/3vKt8gVTew4fbRknUPUbRupY5a4l4kgU4QpO4/cY5j
-# DhNLrddfRHnzNhQGivecRk5c/5CxGwcOkRX7uq+1UcKNJK4kxscnKqEpKBo6cSgC
-# PC6Ro8AlEeKcFEehemhor5unXCBc2XGxDI+7qPjFEmifz0DLQESlE/DmZAwlCEIy
-# sjaKJAL+L3J+HNdJRZboWR3p+nRka7LrZkPas7CM1ekN3fYBIM6ZMWM9CBoYs4Gb
-# T8aTEAb8B4H6i9r5gkn3Ym6hU/oSlBiFLpKR6mhsRDKyZqHnGKSaZFHvMIIFTzCC
-# BDegAwIBAgIQBP3jqtvdtaueQfTZ1SF1TjANBgkqhkiG9w0BAQsFADByMQswCQYD
-# VQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3d3cuZGln
-# aWNlcnQuY29tMTEwLwYDVQQDEyhEaWdpQ2VydCBTSEEyIEFzc3VyZWQgSUQgQ29k
-# ZSBTaWduaW5nIENBMB4XDTIwMDcyMDAwMDAwMFoXDTIzMDcyNTEyMDAwMFowgYsx
-# CzAJBgNVBAYTAkdCMRIwEAYDVQQHEwlXYWtlZmllbGQxJjAkBgNVBAoTHVNlY3Vy
-# ZSBQbGF0Zm9ybSBTb2x1dGlvbnMgTHRkMRgwFgYDVQQLEw9TY3JpcHRpbmdIZWF2
-# ZW4xJjAkBgNVBAMTHVNlY3VyZSBQbGF0Zm9ybSBTb2x1dGlvbnMgTHRkMIIBIjAN
-# BgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAr20nXdaAALva07XZykpRlijxfIPk
-# TUQFAxQgXTW2G5Jc1YQfIYjIePC6oaD+3Zc2WN2Jrsc7bj5Qe5Nj4QHHHf3jopLy
-# g8jXl7Emt1mlyzUrtygoQ1XpBBXnv70dvZibro6dXmK8/M37w5pEAj/69+AYM7IO
-# Fz2CrTIrQjvwjELSOkZ2o+z+iqfax9Z1Tv82+yg9iDHnUxZWhaiEXk9BFRv9WYsz
-# qTXQTEhv8fmUI2aZX48so4mJhNGu7Vp1TGeCik1G959Qk7sFh3yvRugjY0IIXBXu
-# A+LRT00yjkgMe8XoDdaBoIn5y3ZrQ7bCVDjoTrcn/SqfHvhEEMj1a1f0zQIDAQAB
-# o4IBxTCCAcEwHwYDVR0jBBgwFoAUWsS5eyoKo6XqcQPAYPkt9mV1DlgwHQYDVR0O
-# BBYEFE16ovlqIk5uX2JQy6og0OCPrsnJMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUE
-# DDAKBggrBgEFBQcDAzB3BgNVHR8EcDBuMDWgM6Axhi9odHRwOi8vY3JsMy5kaWdp
-# Y2VydC5jb20vc2hhMi1hc3N1cmVkLWNzLWcxLmNybDA1oDOgMYYvaHR0cDovL2Ny
-# bDQuZGlnaWNlcnQuY29tL3NoYTItYXNzdXJlZC1jcy1nMS5jcmwwTAYDVR0gBEUw
-# QzA3BglghkgBhv1sAwEwKjAoBggrBgEFBQcCARYcaHR0cHM6Ly93d3cuZGlnaWNl
-# cnQuY29tL0NQUzAIBgZngQwBBAEwgYQGCCsGAQUFBwEBBHgwdjAkBggrBgEFBQcw
-# AYYYaHR0cDovL29jc3AuZGlnaWNlcnQuY29tME4GCCsGAQUFBzAChkJodHRwOi8v
-# Y2FjZXJ0cy5kaWdpY2VydC5jb20vRGlnaUNlcnRTSEEyQXNzdXJlZElEQ29kZVNp
-# Z25pbmdDQS5jcnQwDAYDVR0TAQH/BAIwADANBgkqhkiG9w0BAQsFAAOCAQEAU9zO
-# 9UpTkPL8DNrcbIaf1w736CgWB5KRQsmp1mhXbGECUCCpOCzlYFCSeiwH9MT0je3W
-# aYxWqIpUMvAI8ndFPVDp5RF+IJNifs+YuLBcSv1tilNY+kfa2OS20nFrbFfl9QbR
-# 4oacz8sBhhOXrYeUOU4sTHSPQjd3lpyhhZGNd3COvc2csk55JG/h2hR2fK+m4p7z
-# sszK+vfqEX9Ab/7gYMgSo65hhFMSWcvtNO325mAxHJYJ1k9XEUTmq828ZmfEeyMq
-# K9FlN5ykYJMWp/vK8w4c6WXbYCBXWL43jnPyKT4tpiOjWOI6g18JMdUxCG41Hawp
-# hH44QHzE1NPeC+1UjTGCAigwggIkAgEBMIGGMHIxCzAJBgNVBAYTAlVTMRUwEwYD
-# VQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xMTAv
-# BgNVBAMTKERpZ2lDZXJ0IFNIQTIgQXNzdXJlZCBJRCBDb2RlIFNpZ25pbmcgQ0EC
-# EAT946rb3bWrnkH02dUhdU4wCQYFKw4DAhoFAKB4MBgGCisGAQQBgjcCAQwxCjAI
-# oAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQBgjcCAQQwHAYKKwYBBAGCNwIB
-# CzEOMAwGCisGAQQBgjcCARUwIwYJKoZIhvcNAQkEMRYEFDUTmSJ6JN1LUCPUFfg1
-# XjJybeH1MA0GCSqGSIb3DQEBAQUABIIBAIKeA3QvI3gpoxsnX7ITcaoux1CVnvO9
-# xpbkMiwG2fEZiCYTqLHIaM1r/zQWUo8GgKllJU2h1LICWWSvD5hObNYHBSNuqGcs
-# 5UfyDNT9I240EQ16HydU74fzwQxsetpM1zmu8QZQ4Vz+33ceyqXT+AWIBOEXwtBq
-# 2hdmGX1awWdZJA69SVLbo6kZdheMjpug1PYjq+tELRGUMpyowp3V8alhDOK6t/1E
-# XA6cdQeBaKYX+XQ2uij2cMMd0PKyhL4GOxLR2G3RlbYTSZsOr4lWsQU5lpuxAroe
-# /YzycPvdeByVCyR/h5sy8NlaQmEYrXEa4nPux3RG+jdFaPZ/0GzXPvk=
-# SIG # End signature block
