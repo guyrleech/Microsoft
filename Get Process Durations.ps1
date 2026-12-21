@@ -75,6 +75,10 @@
     26/11/2026  GRL   -treeWindow details dialog can now search the event log for a process-exit (4689) event: for a parent that is no longer running, and for the process itself when it exited outside the queried time window
     26/11/2026  GRL   -treeWindow process exit search now falls back to a live check: if no exit event is found but the same process (pid, command line, parent) is still running, its live details are shown
     26/11/2026  GRL   Running the script with no parameters now shows a WPF options window (time range, output mode, filters, switches, load a saved JSON) and re-runs the script with the chosen options; includes a Buy Me A Coffee button
+    26/11/2026  GRL   -treeWindow title/status now states a -last window in words ("in the last 10 minutes") rather than only a to-the-second from-time
+    27/11/2026  GRL   Added a Logins button to the no-parameters options window that lists interactive logon sessions (LSA), time sorted, with seconds-before (default 15) and seconds-after (default 180) boxes, and runs the script against the chosen logon
+    27/11/2026  GRL   Embedded a bubbling test tube icon that is shown in the taskbar / title bar of the WPF windows (options window, process tree window and details dialog)
+    01/12/2026  GRL   Added -eventClixml to process events read from a clixml export of Get-WinEvent (offline analysis); the reporting machine(s) are taken from the file
 #>
 
 <#
@@ -97,6 +101,11 @@ Exclude processes which have a match in this comma separated list of regular exp
 .PARAMETER eventLog
 
 The path to an event log file containing saved events
+
+.PARAMETER eventClixml
+
+The path to a clixml file previously produced by exporting Get-WinEvent output, e.g. Get-WinEvent -FilterHashtable @{ LogName = 'Security' ; Id = 4688,4689 } | Export-Clixml events.clixml
+The events are read from the file and processed offline instead of querying a live or saved event log. Cannot be combined with -eventLog. The machine(s) to report on are taken from the events in the file, so -computers is ignored.
 
 .PARAMETER noStop
 
@@ -298,6 +307,7 @@ Param
     [string]$last ,
 	[string]$duration ,
     [string]$eventLog ,
+    [string]$eventClixml ,
     [string]$logonOf ,
     [int]$beforeSeconds = 30 ,
     [int]$afterSeconds = 120 ,
@@ -427,6 +437,10 @@ $LSADefinitions = @'
     }
 '@
 
+## Taskbar / title-bar icon for the WPF windows: a bubbling test tube (64x64 PNG, base64). One line so it passes cleanly
+## into the UI runspaces, where Convert-Base64ToImageSource turns it into the window Icon.
+[string]$scriptIconBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAWUSURBVHhe7VprTBRXFPZn/7XpLD6QFAjRKqEkNbalDyMRUYJ90pAYW23TRlMbdlbCQ6Q8FgFBkF2gs7PrIqA8soCCLIoowUIwNFqrEBEFZEupCf6oCbYpKuVxmjvLbGfvziAbJsvdzX7Jl92ZO/ud75y5985sclasWCb4KJkoimYfKWgWOCrZCYpmUtAYpdKHo3OhmrKplPGGPyNMlZPomB93O/h8z6xepdIH2I6VTBSf+KbSsimUqG+CftZaCH2e/1eVL1Eq3XO/FP1MdNPpf9ZlG6e5Aqj04fbKbgCFktXzyVK0blxBs50Kmp1eGc/Cnu5aiLfUczzQawK/FP38bGBuKJTsNdvssPI+rk0s0B30iWO+pmi2C5n3TTJAQJqBn+rcZ5ihwpY8z221lcKEQUHrrIWL01koWvfdyyrtK3gs4sCtX6VuVJjIumwjbGZO2SUnVoBdzWewAmBUshOosHhMYoCSp2jdM3vj89OaZsFHxc4EJVf0ou9+Kfo51VDd86SxBhs35hm5fcA/sczikLyAxG6G+J1fHW+YC0mvHgvLq6/brjXravrHY64/nt6BjtF4kPrk7McXqp7GttdMbjxmnEHnAg+X30PXIO6v70nclGu67ZdgnLMvgO4ZWmZ4/GUF2uWFJgMPV8xGas2wo6QFcjsGVHxSiK2Wvz4MVddewe8sSr6we3Avf13T0OOYyFLzFNIIzqiyu1b4VCEC6I6gNSo0GZJRA+FF5yGrfSBRWACeyRduHtxS2Fj+bn5D9b7qrlR8/NSth3sjtM3wRmYN+Bz6fykhErkhomc4flcR18Qb/t6QdqYHJYqmNc+MK33fokTRp/B8RJFZH5xe1emXWIYemw56lFJnwmMTA4rWaXHDMvM8cesfh4JmokWML5mvxrFpeCwigW+IFM2enX8DdEhKipSSRY/LGuvx/AuRu7wKOxRAYBxtXtz7ggTR/4bF6BANuYzLpeNyyGVcLh2XQy7jcum4HHIZl0vH5ZDLuFw6LodcxuXScTnkMi6Xjsshl3G5dFwOMeNU7UG1M5TSwWMRCTHjn4/qwBlK6eCxiISY8ZjfGHCGUjp4LCIhZvzTkVJwhlI6eCwiIWb8kwcl4AyldPBYRELM+EfDxeAMpXTwWERCzPiuQS04QykdPBaREDMefV8DzlBKB49FJMSMRw0UgTOU0sFjEQkx4zvvngCcXw6dhG+Gyx3OI0rp4LGIhJjxyDuFIOT+4Up4Mv2UY+roObsxRCkdPBaREDMe0VcAQh6xnLUV4Pgfl+zGEKV08FhEQsz4tt7jgDP79xbIH2uFnX0nHMakdPBYRELM+PitPHCGUjp4LCIhZnzrr8fgRYy9w8AX/Qbuu5QOHotIiBnfcjMXFuK+u0Z4Mj3JMWm4zvMK8P6NHFiICYMmWwFyLC2eV4D3rmfDi5jxoAmyR8yw9RcPXAJhPx8FIWNvM3CgvxL29BnszvOU0sFjEQkx4+/0ZAHP/JGLMPHvpI2VD7ttYzyldPBYRELM+FvX1IC4ve1HUJquwts5tbZxRP9UPQRqNBBcl8ddJ6WDxyISYsbf7FBDgEZjl7QU16pLgIor3SCmg8ciErhx1DqzKplxSHQhok4wvNvEfQsgws9YM2Rd7OEY13gZ/As0sDLB2gghRY8ogK+6GIKbMyHt3jnQjlyGo4PNsLkzE0Kv/gAhremwNkfr8BuPKcBrJQUQ0pHKbXBS2PRTBgRV5Dj81u0LsCazGILbjyyYPI8PunJRX7Cty9ztC4A2tPWNaYtKnoe18dK+9dZtC4B6+15vS3aqAAie8xRQsofWX0pyugAKmt3tlgVArW7YDNiNX7MYoJchtywAAkWzbZxpmn20lNZWW4Olkp1Yis6yAN0xOUwjHSK7w73wwgsvvPDCCy/cGf8Bkgu1O1I+/GIAAAAASUVORK5CYII='
+
 Function Get-FileInfo
 {
     Param
@@ -436,7 +450,7 @@ Function Get-FileInfo
 
     [bool]$excluded = $false 
 
-    if( ! ( $exeProperties = $fileProperties[ $started.Value.NewProcessName ] ) )
+    if( -Not ( $exeProperties = $fileProperties[ $started.Value.NewProcessName ] ) )
     {
         if( $remoteParam.Count )
         {
@@ -572,7 +586,7 @@ Function Show-ProcessTree
         [int]$TimelineWidth = 40
     )
 
-    if( ! $Processes -or ! $Processes.Count )
+    if( -Not $Processes -or -Not $Processes.Count )
     {
         return
     }
@@ -598,7 +612,7 @@ Function Show-ProcessTree
         {
             [int]$ownPid = $proc.NewProcessId
             $list = $byPid[ $ownPid ]
-            if( ! $list )
+            if( -Not $list )
             {
                 $list = [System.Collections.Generic.List[object]]::new()
                 $byPid[ $ownPid ] = $list
@@ -621,7 +635,7 @@ Function Show-ProcessTree
                 ## parent must have started no later than the child and (if it ended) still have been alive when the child started
                 if( $candidate._TreeId -ne $proc._TreeId -and $null -ne $candidate.Start -and $candidate.Start -le $proc.Start -and ( $null -eq $candidate.End -or $candidate.End -ge $proc.Start ) )
                 {
-                    if( ! $parent -or $candidate.Start -gt $parent.Start )
+                    if( -Not $parent -or $candidate.Start -gt $parent.Start )
                     {
                         $parent = $candidate ## closest preceding instance of that pid
                     }
@@ -631,7 +645,7 @@ Function Show-ProcessTree
         if( $parent )
         {
             $kids = $childrenOf[ $parent._TreeId ]
-            if( ! $kids )
+            if( -Not $kids )
             {
                 $kids = [System.Collections.Generic.List[object]]::new()
                 $childrenOf[ $parent._TreeId ] = $kids
@@ -892,7 +906,7 @@ Function Show-ProcessTreeWindow
 
     [bool]$fromSaved = ( $null -ne $PrebuiltRootNodes -and @( $PrebuiltRootNodes ).Count -gt 0 )
 
-    if( ! $fromSaved -and ( ! $Processes -or ! $Processes.Count ) )
+    if( -Not $fromSaved -and ( -Not $Processes -or -Not $Processes.Count ) )
     {
         Write-Warning 'No processes to show'
         return
@@ -931,7 +945,7 @@ Function Show-ProcessTreeWindow
         {
             [int]$ownPid = $proc.NewProcessId
             $list = $byPid[ $ownPid ]
-            if( ! $list )
+            if( -Not $list )
             {
                 $list = [System.Collections.Generic.List[object]]::new()
                 $byPid[ $ownPid ] = $list
@@ -951,7 +965,7 @@ Function Show-ProcessTreeWindow
             {
                 if( $candidate._TreeId -ne $proc._TreeId -and $null -ne $candidate.Start -and $candidate.Start -le $proc.Start -and ( $null -eq $candidate.End -or $candidate.End -ge $proc.Start ) )
                 {
-                    if( ! $parent -or $candidate.Start -gt $parent.Start )
+                    if( -Not $parent -or $candidate.Start -gt $parent.Start )
                     {
                         $parent = $candidate
                     }
@@ -961,7 +975,7 @@ Function Show-ProcessTreeWindow
         if( $parent )
         {
             $kids = $childrenOf[ $parent._TreeId ]
-            if( ! $kids )
+            if( -Not $kids )
             {
                 $kids = [System.Collections.Generic.List[object]]::new()
                 $childrenOf[ $parent._TreeId ] = $kids
@@ -1327,7 +1341,7 @@ $columnDefs
     ## Show on a dedicated STA runspace so it works whatever apartment the script was started in (a plain .NET
     ## thread has no PowerShell runspace, so the scriptblock is run via a PowerShell instance on an STA runspace).
     [string]$uiScript = @'
-param( $xaml , $headerText , $rootNodes , $themeXaml )
+param( $xaml , $headerText , $rootNodes , $themeXaml , $iconBase64 )
 Add-Type -AssemblyName PresentationFramework , PresentationCore , WindowsBase , System.Xaml
 
 ## The dark mode choice is remembered between runs under HKCU so the window opens in the last-used theme
@@ -1393,6 +1407,65 @@ function Convert-Base64ToImageSource( $base64 )
     $image.EndInit()
     $image.Freeze()
     $image
+}
+
+## Force a window's taskbar + title-bar icon from the base64 PNG. Setting Window.Icon alone does not reliably reach the
+## taskbar when the script is hosted in a console process, so the icon is also pushed to the window handle via WM_SETICON
+## (small + big) once the handle exists. One shared HICON is built for the runspace and reused for every window.
+function Set-TaskbarIcon( $win , $base64 )
+{
+    if( [string]::IsNullOrEmpty( $base64 ) -or $null -eq $win ) { return }
+    try
+    {
+        Add-Type -AssemblyName System.Drawing -ErrorAction Stop
+        if( -not ( [System.Management.Automation.PSTypeName]'Win32.WindowIcon' ).Type )
+        {
+            ## one-line member definition (a here-string here would close the outer here-string this script lives in)
+            $sendMessageDef = '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern System.IntPtr SendMessage(System.IntPtr hWnd, int msg, System.IntPtr wParam, System.IntPtr lParam);'
+            Add-Type -Namespace 'Win32' -Name 'WindowIcon' -MemberDefinition $sendMessageDef
+        }
+        ## build crisp 16px (taskbar / title bar) and 32px (alt-tab) icons from the source PNG - a single large HICON that
+        ## Windows has to shrink itself renders poorly / can look blank at small sizes, so downscale with good quality here
+        if( -not $script:windowHiconSmall )
+        {
+            $bytes  = [Convert]::FromBase64String( $base64 )
+            $stream = New-Object System.IO.MemoryStream( , $bytes )
+            $source = New-Object System.Drawing.Bitmap( $stream )
+            $small  = New-Object System.Drawing.Bitmap( 16 , 16 )
+            $gfxS   = [System.Drawing.Graphics]::FromImage( $small )
+            $gfxS.InterpolationMode = 'HighQualityBicubic' ; $gfxS.SmoothingMode = 'AntiAlias' ; $gfxS.PixelOffsetMode = 'HighQuality'
+            $gfxS.DrawImage( $source , 0 , 0 , 16 , 16 ) ; $gfxS.Dispose()
+            $big    = New-Object System.Drawing.Bitmap( 32 , 32 )
+            $gfxB   = [System.Drawing.Graphics]::FromImage( $big )
+            $gfxB.InterpolationMode = 'HighQualityBicubic' ; $gfxB.SmoothingMode = 'AntiAlias' ; $gfxB.PixelOffsetMode = 'HighQuality'
+            $gfxB.DrawImage( $source , 0 , 0 , 32 , 32 ) ; $gfxB.Dispose()
+            $script:windowHiconSmall = $small.GetHicon()
+            $script:windowHiconBig   = $big.GetHicon()
+        }
+        ## WM_SETICON = 0x80 ; wParam 0 = ICON_SMALL (taskbar/title bar) , 1 = ICON_BIG (alt-tab)
+        $applyIcon = {
+            param( $s , $e )
+            try
+            {
+                $hwnd = ( New-Object System.Windows.Interop.WindowInteropHelper( $s ) ).Handle
+                if( $hwnd -ne [System.IntPtr]::Zero -and $script:windowHiconSmall )
+                {
+                    [void][Win32.WindowIcon]::SendMessage( $hwnd , 0x80 , [System.IntPtr]0 , $script:windowHiconSmall )
+                    [void][Win32.WindowIcon]::SendMessage( $hwnd , 0x80 , [System.IntPtr]1 , $script:windowHiconBig )
+                }
+            }
+            catch {}
+        }
+        if( ( New-Object System.Windows.Interop.WindowInteropHelper( $win ) ).Handle -ne [System.IntPtr]::Zero )
+        {
+            & $applyIcon $win $null          ## handle already created -> set now
+        }
+        else
+        {
+            $win.add_SourceInitialized( $applyIcon )   ## otherwise set as soon as the handle exists
+        }
+    }
+    catch {}
 }
 
 ## All of a node's properties (the full detail set, not just the on-screen columns) as a JSON object
@@ -1886,6 +1959,7 @@ $themeXaml
 </Window>
 "@
     $detailWindow = [System.Windows.Markup.XamlReader]::Parse( $detailXaml )
+    if( $iconBase64 ) { try { $detailWindow.Icon = Convert-Base64ToImageSource -base64 $iconBase64 } catch {} ; Set-TaskbarIcon -win $detailWindow -base64 $iconBase64 }
     Set-WindowTheme -win $detailWindow -dark $script:darkMode
     $detailWindow.Owner = $owner
     $detailWindow.Title = "Process details - $($node.Name) ($($node.Pid))"
@@ -1949,6 +2023,7 @@ $themeXaml
 }
 
 $window = [System.Windows.Markup.XamlReader]::Parse( $xaml )
+if( $iconBase64 ) { try { $window.Icon = Convert-Base64ToImageSource -base64 $iconBase64 } catch {} ; Set-TaskbarIcon -win $window -base64 $iconBase64 }   ## bubbling test tube icon in the taskbar / title bar
 Set-WindowTheme -win $window -dark $script:darkMode
 $window.FindName( 'Header' ).Text = $headerText
 $tree = $window.FindName( 'Tree' )
@@ -2144,7 +2219,7 @@ $darkToggle.add_Click( {
     {
         $powershell = [powershell]::Create()
         $powershell.Runspace = $runspace
-        [void]$powershell.AddScript( $uiScript ).AddArgument( $xaml ).AddArgument( $headerText ).AddArgument( $rootNodes ).AddArgument( $themeXaml )
+        [void]$powershell.AddScript( $uiScript ).AddArgument( $xaml ).AddArgument( $headerText ).AddArgument( $rootNodes ).AddArgument( $themeXaml ).AddArgument( $scriptIconBase64 )
         [void]$powershell.Invoke()
         if( $powershell.Streams.Error.Count )
         {
@@ -2234,18 +2309,31 @@ function Show-LauncherWindow
     [string]$launcherXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Get Process Durations" Width="700" Height="800" MinWidth="560" MinHeight="520" WindowStartupLocation="CenterScreen">
+        Title="Get Process Durations" Width="700" Height="900" MinWidth="560" MinHeight="520" WindowStartupLocation="CenterScreen">
   <DockPanel Margin="10">
     <TextBlock DockPanel.Dock="Top" Text="Choose what to show, then click Run." FontWeight="Bold" Margin="0,0,0,8"/>
     <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,0" LastChildFill="False">
       <Button x:Name="CoffeeButton" DockPanel.Dock="Left" Cursor="Hand" ToolTip="Buy me a coffee!" Height="30" Padding="4,2">
         <Viewbox Stretch="Uniform"><Image x:Name="CoffeeImage" Stretch="Fill"/></Viewbox>
       </Button>
+      <Button x:Name="LoginsButton" DockPanel.Dock="Left" Content="Logins..." Height="30" Padding="10,2" Margin="12,0,0,0" ToolTip="List interactive logon sessions and run against a chosen logon"/>
       <Button x:Name="CancelButton" DockPanel.Dock="Right" Content="Cancel" Width="90" Height="30" Margin="8,0,0,0" IsCancel="True"/>
       <Button x:Name="RunButton" DockPanel.Dock="Right" Content="Run" Width="120" Height="30" IsDefault="True"/>
     </DockPanel>
     <ScrollViewer VerticalScrollBarVisibility="Auto">
       <StackPanel>
+        <GroupBox Header="Events" Margin="0,0,0,8" Padding="8">
+          <StackPanel>
+            <RadioButton x:Name="RbLiveEvents" GroupName="Source" Content="Security event log of the computers below" IsChecked="True" Margin="0,3"/>
+            <StackPanel Orientation="Horizontal" Margin="0,3">
+              <RadioButton x:Name="RbClixml" GroupName="Source" Content="Events exported to a clixml file" VerticalAlignment="Center"
+                           ToolTip="A file from Get-WinEvent ... | Export-Clixml. The computers are taken from the events in the file"/>
+              <TextBox x:Name="TxtClixmlFile" Width="300" Margin="8,0,6,0"/>
+              <Button x:Name="BrowseClixmlButton" Content="Browse..." Padding="8,1"/>
+            </StackPanel>
+          </StackPanel>
+        </GroupBox>
+
         <GroupBox Header="Time range" Margin="0,0,0,8" Padding="8">
           <StackPanel>
             <RadioButton x:Name="RbAll" GroupName="Time" Content="All processes (from the first event in the log)" Margin="0,3"/>
@@ -2342,7 +2430,7 @@ function Show-LauncherWindow
 '@
 
     [string]$launcherScript = @'
-param( $xaml , $coffeeBase64 )
+param( $xaml , $coffeeBase64 , $lsaDefinitions , $iconBase64 )
 Add-Type -AssemblyName PresentationFramework , PresentationCore , WindowsBase , System.Xaml
 
 function Convert-Base64ToImageSource( $base64 )
@@ -2358,12 +2446,232 @@ function Convert-Base64ToImageSource( $base64 )
     catch { $null }
 }
 
+## Force a window's taskbar + title-bar icon from the base64 PNG. Setting Window.Icon alone does not reliably reach the
+## taskbar when the script is hosted in a console process, so the icon is also pushed to the window handle via WM_SETICON.
+function Set-TaskbarIcon( $win , $base64 )
+{
+    if( [string]::IsNullOrEmpty( $base64 ) -or $null -eq $win ) { return }
+    try
+    {
+        Add-Type -AssemblyName System.Drawing -ErrorAction Stop
+        if( -not ( [System.Management.Automation.PSTypeName]'Win32.WindowIcon' ).Type )
+        {
+            ## one-line member definition (a here-string here would close the outer here-string this script lives in)
+            $sendMessageDef = '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern System.IntPtr SendMessage(System.IntPtr hWnd, int msg, System.IntPtr wParam, System.IntPtr lParam);'
+            Add-Type -Namespace 'Win32' -Name 'WindowIcon' -MemberDefinition $sendMessageDef
+        }
+        ## build crisp 16px (taskbar / title bar) and 32px (alt-tab) icons from the source PNG - a single large HICON that
+        ## Windows has to shrink itself renders poorly / can look blank at small sizes, so downscale with good quality here
+        if( -not $script:windowHiconSmall )
+        {
+            $bytes  = [Convert]::FromBase64String( $base64 )
+            $stream = New-Object System.IO.MemoryStream( , $bytes )
+            $source = New-Object System.Drawing.Bitmap( $stream )
+            $small  = New-Object System.Drawing.Bitmap( 16 , 16 )
+            $gfxS   = [System.Drawing.Graphics]::FromImage( $small )
+            $gfxS.InterpolationMode = 'HighQualityBicubic' ; $gfxS.SmoothingMode = 'AntiAlias' ; $gfxS.PixelOffsetMode = 'HighQuality'
+            $gfxS.DrawImage( $source , 0 , 0 , 16 , 16 ) ; $gfxS.Dispose()
+            $big    = New-Object System.Drawing.Bitmap( 32 , 32 )
+            $gfxB   = [System.Drawing.Graphics]::FromImage( $big )
+            $gfxB.InterpolationMode = 'HighQualityBicubic' ; $gfxB.SmoothingMode = 'AntiAlias' ; $gfxB.PixelOffsetMode = 'HighQuality'
+            $gfxB.DrawImage( $source , 0 , 0 , 32 , 32 ) ; $gfxB.Dispose()
+            $script:windowHiconSmall = $small.GetHicon()
+            $script:windowHiconBig   = $big.GetHicon()
+        }
+        ## WM_SETICON = 0x80 ; wParam 0 = ICON_SMALL (taskbar/title bar) , 1 = ICON_BIG (alt-tab)
+        $applyIcon = {
+            param( $s , $e )
+            try
+            {
+                $hwnd = ( New-Object System.Windows.Interop.WindowInteropHelper( $s ) ).Handle
+                if( $hwnd -ne [System.IntPtr]::Zero -and $script:windowHiconSmall )
+                {
+                    [void][Win32.WindowIcon]::SendMessage( $hwnd , 0x80 , [System.IntPtr]0 , $script:windowHiconSmall )
+                    [void][Win32.WindowIcon]::SendMessage( $hwnd , 0x80 , [System.IntPtr]1 , $script:windowHiconBig )
+                }
+            }
+            catch {}
+        }
+        if( ( New-Object System.Windows.Interop.WindowInteropHelper( $win ) ).Handle -ne [System.IntPtr]::Zero )
+        {
+            & $applyIcon $win $null
+        }
+        else
+        {
+            $win.add_SourceInitialized( $applyIcon )
+        }
+    }
+    catch {}
+}
+
 function Split-List( $text )
 {
     , @( [string]$text -split '[,;]' | ForEach-Object { $_.Trim() } | Where-Object { $_ } )
 }
 
+## Enumerate interactive logon sessions via LSA (the same mechanism -logonOf uses), returned most-recent first.
+## Self-contained so it works in this separate options-window runspace - the LSA C# is passed in as $lsaDefinitions.
+function Get-LogonSessions
+{
+    Param( [string]$LsaDefinitions )
+
+    if( [string]::IsNullOrEmpty( $LsaDefinitions ) ) { return @() }
+    if( -Not ( ([System.Management.Automation.PSTypeName]'Win32.Secure32').Type ) )
+    {
+        Add-Type -MemberDefinition $LsaDefinitions -Name 'Secure32' -Namespace 'Win32' -UsingNamespace System.Text -Debug:$false
+    }
+
+    $count = [UInt64]0
+    $luidPtr = [IntPtr]::Zero
+    [uint64]$ntStatus = [Win32.Secure32]::LsaEnumerateLogonSessions( [ref]$count , [ref]$luidPtr )
+    if( $ntStatus -or -Not $count -or $luidPtr -eq [IntPtr]::Zero ) { return @() }
+
+    [IntPtr]$iter = $luidPtr
+    $sessions = @( For( [uint64]$i = 0 ; $i -lt $count ; $i++ )
+    {
+        $sessionData = [IntPtr]::Zero
+        $status = [Win32.Secure32]::LsaGetLogonSessionData( $iter , [ref]$sessionData )
+        if( -Not $status -and $sessionData -ne [IntPtr]::Zero )
+        {
+            $data = [System.Runtime.InteropServices.Marshal]::PtrToStructure( $sessionData , [type][Win32.Secure32+SECURITY_LOGON_SESSION_DATA] )
+            if( $data.PSiD -ne [IntPtr]::Zero )
+            {
+                $sid = New-Object -TypeName System.Security.Principal.SecurityIdentifier -ArgumentList $data.PSiD
+                [datetime]$loginTime = [datetime]::FromFileTime( $data.LoginTime )
+                $thisUser   = [System.Runtime.InteropServices.Marshal]::PtrToStringUni( $data.Username.buffer )
+                $thisDomain = [System.Runtime.InteropServices.Marshal]::PtrToStringUni( $data.LoginDomain.buffer )
+                try   { $secType = [Win32.Secure32+SECURITY_LOGON_TYPE]$data.LogonType }
+                catch { $secType = 'Unknown' }
+                if( $secType -match 'Interactive' )   ## interactive / remote-interactive / cached-interactive logons only, as -logonOf uses
+                {
+                    $logonServer = [System.Runtime.InteropServices.Marshal]::PtrToStringUni( $data.LogonServer.buffer )
+                    $upn         = [System.Runtime.InteropServices.Marshal]::PtrToStringUni( $data.Upn.buffer )
+                    [pscustomobject]@{
+                        Username     = $thisUser
+                        Domain       = $thisDomain
+                        Session      = $data.Session
+                        LogonServer  = $logonServer
+                        UPN          = $upn
+                        SecurityType = $secType
+                        LoginTime    = [datetime]$loginTime
+                        Sid          = $sid
+                    }
+                }
+            }
+            [void][Win32.Secure32]::LsaFreeReturnBuffer( $sessionData )
+        }
+        $iter = $iter.ToInt64() + [System.Runtime.InteropServices.Marshal]::SizeOf( [type][Win32.Secure32+LUID] )
+    } ) | Sort-Object -Descending -Property 'LoginTime'
+
+    [void]( [Win32.Secure32]::LsaFreeReturnBuffer( $luidPtr ) )
+    $sessions
+}
+
+## Show a time-sorted table of interactive logons. If one is chosen (with the seconds before/after), returns a hashtable
+## of { logonOf ; logonAround ; beforeSeconds ; afterSeconds } to run the script against; otherwise returns $null.
+function Show-LogonSessionsWindow( $owner )
+{
+    [array]$sessions = @( Get-LogonSessions -LsaDefinitions $lsaDefinitions )
+    if( $sessions.Count -eq 0 )
+    {
+        [void][System.Windows.MessageBox]::Show( $owner , 'No interactive logon sessions were returned by LSA (you may need to run the script elevated).' , 'Logon sessions' , 'OK' , 'Information' )
+        return $null
+    }
+
+    [array]$rows = @( ForEach( $sess in $sessions )
+    {
+        [pscustomobject]@{
+            Display_Time    = Get-Date -Date $sess.LoginTime -Format 'yyyy-MM-dd HH:mm:ss'
+            Display_User    = "$($sess.Domain)\$($sess.Username)"
+            Display_Type    = [string]$sess.SecurityType
+            Display_Session = [string]$sess.Session
+            Display_Server  = [string]$sess.LogonServer
+            Display_Upn     = [string]$sess.UPN
+            Username        = [string]$sess.Username      ## bare SAM name for -logonOf
+            LoginTimeRaw    = [datetime]$sess.LoginTime    ## exact time for -logonAround
+        }
+    } )
+
+    $logonXaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Logon sessions" Height="520" Width="920" WindowStartupLocation="CenterOwner">
+  <DockPanel Margin="8">
+    <TextBlock DockPanel.Dock="Top" FontWeight="Bold" Margin="0,0,0,6" TextWrapping="Wrap"
+       Text="Interactive logon sessions (most recent first). Pick a logon, set how many seconds before and after it to search, then Run."/>
+    <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="0,8,0,0">
+      <TextBlock Text="Seconds before logon:" VerticalAlignment="Center" Margin="0,0,6,0"/>
+      <TextBox x:Name="TxtBefore" Width="60" Text="15" VerticalAlignment="Center"/>
+      <TextBlock Text="Seconds after logon:" VerticalAlignment="Center" Margin="16,0,6,0"/>
+      <TextBox x:Name="TxtAfter" Width="60" Text="180" VerticalAlignment="Center"/>
+      <Button x:Name="RunLogonButton" Content="Run against selected logon" Padding="12,3" Margin="24,0,0,0" IsEnabled="False"/>
+      <Button x:Name="CloseLogonButton" Content="Close" Padding="16,3" Margin="8,0,0,0" IsCancel="True"/>
+    </StackPanel>
+    <DataGrid x:Name="LogonGrid" IsReadOnly="True" AutoGenerateColumns="False" HeadersVisibility="Column"
+              CanUserAddRows="False" SelectionMode="Single" GridLinesVisibility="Horizontal"
+              FontFamily="Consolas" VerticalScrollBarVisibility="Auto">
+      <DataGrid.Columns>
+        <DataGridTextColumn Header="Logon Time"   Binding="{Binding Display_Time}"    Width="150"/>
+        <DataGridTextColumn Header="User"         Binding="{Binding Display_User}"    Width="210"/>
+        <DataGridTextColumn Header="Type"         Binding="{Binding Display_Type}"    Width="140"/>
+        <DataGridTextColumn Header="Session"      Binding="{Binding Display_Session}" Width="70"/>
+        <DataGridTextColumn Header="Logon Server" Binding="{Binding Display_Server}"  Width="130"/>
+        <DataGridTextColumn Header="UPN"          Binding="{Binding Display_Upn}"     Width="*"/>
+      </DataGrid.Columns>
+    </DataGrid>
+  </DockPanel>
+</Window>
+"@
+
+    $logonWindow = [System.Windows.Markup.XamlReader]::Parse( $logonXaml )
+    if( $iconBase64 ) { $ico = Convert-Base64ToImageSource -base64 $iconBase64 ; if( $ico ) { $logonWindow.Icon = $ico } ; Set-TaskbarIcon -win $logonWindow -base64 $iconBase64 }
+    $logonWindow.Owner = $owner
+    $logonGrid = $logonWindow.FindName( 'LogonGrid' )
+    $logonGrid.ItemsSource = $rows
+
+    ## only enable Run once a logon is selected
+    $logonGrid.add_SelectionChanged( { param( $s , $e ) ([System.Windows.Window]::GetWindow( $s )).FindName( 'RunLogonButton' ).IsEnabled = ( $null -ne $s.SelectedItem ) } )
+
+    $logonWindow.FindName( 'CloseLogonButton' ).add_Click( { param( $s , $e ) ([System.Windows.Window]::GetWindow( $s )).Close() } )
+
+    ## double-clicking a row is a shortcut for selecting it and clicking Run
+    $logonGrid.AddHandler( [System.Windows.Controls.Control]::MouseDoubleClickEvent , [System.Windows.Input.MouseButtonEventHandler]{
+        param( $s , $e )
+        $runButton = ([System.Windows.Window]::GetWindow( $s )).FindName( 'RunLogonButton' )
+        if( $runButton.IsEnabled ) { $runButton.RaiseEvent( [System.Windows.RoutedEventArgs]::new( [System.Windows.Controls.Button]::ClickEvent ) ) }
+    } )
+
+    $logonWindow.FindName( 'RunLogonButton' ).add_Click( {
+        param( $s , $e )
+        $w = [System.Windows.Window]::GetWindow( $s )
+        $sel = $w.FindName( 'LogonGrid' ).SelectedItem
+        if( $null -eq $sel ) { return }
+
+        [int]$before = 0 ; [int]$after = 0
+        if( -not [int]::TryParse( ([string]$w.FindName( 'TxtBefore' ).Text).Trim() , [ref]$before ) -or
+            -not [int]::TryParse( ([string]$w.FindName( 'TxtAfter'  ).Text).Trim() , [ref]$after )  -or
+            $before -lt 0 -or $after -lt 0 )
+        {
+            [void][System.Windows.MessageBox]::Show( $w , 'Enter whole numbers (0 or more) for the seconds before and after the logon.' , 'Logon sessions' , 'OK' , 'Warning' )
+            return
+        }
+
+        $w.Tag = @{
+            logonOf       = [string]$sel.Username
+            logonAround   = $sel.LoginTimeRaw.ToString( 'o' )   ## exact session time -> -logonAround picks this logon for the user
+            beforeSeconds = $before
+            afterSeconds  = $after
+        }
+        $w.DialogResult = $true
+        $w.Close()
+    } )
+
+    [void]$logonWindow.ShowDialog()
+    if( $logonWindow.Tag -is [System.Collections.IDictionary] ) { $logonWindow.Tag } else { $null }
+}
+
 $window = [System.Windows.Markup.XamlReader]::Parse( $xaml )
+if( $iconBase64 ) { $ico = Convert-Base64ToImageSource -base64 $iconBase64 ; if( $ico ) { $window.Icon = $ico } ; Set-TaskbarIcon -win $window -base64 $iconBase64 }   ## bubbling test tube icon in the taskbar
 
 ## sensible defaults that depend on "now" (set in code so the XAML can stay static)
 $window.FindName( 'DpStart' ).SelectedDate = ( Get-Date ).Date
@@ -2375,11 +2683,61 @@ $coffeeImage = $window.FindName( 'CoffeeImage' )
 if( $coffeeImage ) { $img = Convert-Base64ToImageSource -base64 $coffeeBase64 ; if( $img ) { $coffeeImage.Source = $img } }
 $window.FindName( 'CoffeeButton' ).add_Click( { param( $s , $e ) $e.Handled = $true ; try { Start-Process -FilePath 'https://www.buymeacoffee.com/guyrleech' -Verb Open } catch {} } )
 
+## Logins - list interactive logon sessions; picking one (with seconds before/after) runs the script against that logon,
+## honouring the output mode chosen above. Closes the options window so the main script re-runs with these parameters.
+$window.FindName( 'LoginsButton' ).add_Click( {
+    param( $s , $e )
+    $logon = Show-LogonSessionsWindow -owner $window
+    if( $null -eq $logon ) { return }   ## cancelled / closed without choosing
+
+    $r = @{
+        logonOf       = $logon.logonOf
+        logonAround   = $logon.logonAround
+        beforeSeconds = $logon.beforeSeconds
+        afterSeconds  = $logon.afterSeconds
+    }
+    ## honour the chosen output mode (grid view is the default and adds nothing)
+    if(     $window.FindName( 'RbTreeView' ).IsChecked ) { $r.treeView = $true }
+    elseif( $window.FindName( 'RbSummary' ).IsChecked )  { $r.summary = $true }
+    elseif( $window.FindName( 'RbGrid' ).IsChecked )     { }
+    else                                                 { $r.treeWindow = $true }
+
+    $window.Tag = $r
+    $window.DialogResult = $true
+    $window.Close()
+} )
+
 $window.FindName( 'BrowseLoadButton' ).add_Click( {
     param( $s , $e )
     $dialog = New-Object Microsoft.Win32.OpenFileDialog
     $dialog.Title = 'Open a saved process tree' ; $dialog.Filter = 'Process tree (*.json)|*.json|All files (*.*)|*.*'
     if( $dialog.ShowDialog() -eq $true ) { $window.FindName( 'TxtLoadFile' ).Text = $dialog.FileName ; $window.FindName( 'RbLoad' ).IsChecked = $true }
+} )
+## events from a clixml file rather than an event log - computers come from the file so that box is disabled, and as the
+## default time range of today is unlikely to suit events exported earlier, Between is changed to All (which can be changed back)
+$window.FindName( 'RbClixml' ).add_Checked( {
+    param( $s , $e )
+    $computersBox = $window.FindName( 'TxtComputers' )
+    $computersBox.IsEnabled = $false
+    $computersBox.ToolTip   = 'Not used for a clixml file - the computers are taken from the events in the file'
+    if( $window.FindName( 'RbBetween' ).IsChecked ) { $window.FindName( 'RbAll' ).IsChecked = $true }
+} )
+$window.FindName( 'RbClixml' ).add_Unchecked( {
+    param( $s , $e )
+    $computersBox = $window.FindName( 'TxtComputers' )
+    $computersBox.IsEnabled = $true
+    $computersBox.ToolTip   = $null
+} )
+## typing or pasting a file name chooses the clixml option
+$window.FindName( 'TxtClixmlFile' ).add_TextChanged( {
+    param( $s , $e )
+    if( $s.Text.Trim() ) { $window.FindName( 'RbClixml' ).IsChecked = $true }
+} )
+$window.FindName( 'BrowseClixmlButton' ).add_Click( {
+    param( $s , $e )
+    $dialog = New-Object Microsoft.Win32.OpenFileDialog
+    $dialog.Title = 'Open events exported with Export-Clixml' ; $dialog.Filter = 'Clixml (*.clixml;*.xml)|*.clixml;*.xml|All files (*.*)|*.*'
+    if( $dialog.ShowDialog() -eq $true ) { $window.FindName( 'TxtClixmlFile' ).Text = $dialog.FileName ; $window.FindName( 'RbClixml' ).IsChecked = $true }
 } )
 $window.FindName( 'BrowseOutputButton' ).add_Click( {
     param( $s , $e )
@@ -2424,6 +2782,29 @@ $window.FindName( 'RunButton' ).add_Click( {
     }
     ## "All" adds no time parameter
 
+    ## event source - the live event log adds nothing
+    [bool]$fromClixml = [bool]$window.FindName( 'RbClixml' ).IsChecked
+    if( $fromClixml )
+    {
+        [string]$clixmlFile = $window.FindName( 'TxtClixmlFile' ).Text.Trim().Trim( '"' )
+        if( -Not $clixmlFile )
+        {
+            [void][System.Windows.MessageBox]::Show( $window , 'Choose the clixml file of exported events, or pick the event log option.' , 'Get Process Durations' , 'OK' , 'Warning' )
+            return
+        }
+        if( -Not ( Test-Path -LiteralPath $clixmlFile -PathType Leaf ) )
+        {
+            [void][System.Windows.MessageBox]::Show( $window , "Clixml file `"$clixmlFile`" does not exist." , 'Get Process Durations' , 'OK' , 'Warning' )
+            return
+        }
+        if( $r.ContainsKey( 'loadFile' ) )
+        {
+            [void][System.Windows.MessageBox]::Show( $window , 'A saved JSON tree cannot be loaded together with a clixml file of events - pick a different time range option or the event log option.' , 'Get Process Durations' , 'OK' , 'Warning' )
+            return
+        }
+        $r.eventClixml = $clixmlFile
+    }
+
     ## output mode (grid view is the default, so it adds nothing)
     if(     $window.FindName( 'RbTreeWindow' ).IsChecked ) { $r.treeWindow = $true }
     elseif( $window.FindName( 'RbTreeView' ).IsChecked )   { $r.treeView = $true }
@@ -2435,7 +2816,7 @@ $window.FindName( 'RunButton' ).add_Click( {
     $parents      = Split-List $window.FindName( 'TxtParents' ).Text         ; if( $parents.Count )         { $r.parents = $parents }
     $pidList      = Split-List $window.FindName( 'TxtPids' ).Text            ; if( $pidList.Count )         { $r.pids = $pidList }
     [string]$computersText = $window.FindName( 'TxtComputers' ).Text.Trim()
-    if( $computersText -and $computersText -ne $env:COMPUTERNAME )
+    if( -Not $fromClixml -and $computersText -and $computersText -ne $env:COMPUTERNAME )   ## computers come from the file with clixml
     {
         $computerList = Split-List $computersText ; if( $computerList.Count ) { $r.computers = $computerList }
     }
@@ -2472,7 +2853,7 @@ if( $window.Tag -is [System.Collections.IDictionary] ) { $window.Tag }
     {
         $launcherPowershell = [powershell]::Create()
         $launcherPowershell.Runspace = $launcherRunspace
-        [void]$launcherPowershell.AddScript( $launcherScript ).AddArgument( $launcherXaml ).AddArgument( $launcherCoffee )
+        [void]$launcherPowershell.AddScript( $launcherScript ).AddArgument( $launcherXaml ).AddArgument( $launcherCoffee ).AddArgument( $LSADefinitions ).AddArgument( $scriptIconBase64 )
         $output = $launcherPowershell.Invoke()
         ForEach( $item in $output ) { if( $item -is [System.Collections.IDictionary] ) { $result = $item } }
         if( $launcherPowershell.Streams.Error.Count )
@@ -2569,7 +2950,7 @@ if( $enable -or $disable )
     ForEach( $requiredAuditEvent in $requiredAuditEvents.GetEnumerator() )
     {
         $process = Start-Process -FilePath auditpol.exe -ArgumentList "/set /subcategory:{$($requiredAuditEvent.Value)} /success:$state" -Wait -WindowStyle Hidden -PassThru
-        if( ! $process -or $process.ExitCode )
+        if( -Not $process -or $process.ExitCode )
         {
             Write-Error "Error running auditpol.exe to set $($requiredAuditEvent.Name) auditing to $state - error $($process|Select-Object -ExpandProperty ExitCode)"
             $errors++
@@ -2594,13 +2975,112 @@ if( $PSBoundParameters[ 'nostop' ] -and $PSBoundParameters[ 'crashes' ] )
     Throw "Cannot use -nostop and -crashes"
 }
 
+## When -eventClixml is used these hold the imported (deserialized) event records; $null means "query the live / saved event log as normal"
+$script:clixmlEvents = $null
+
+<#
+.SYNOPSIS
+    Filter imported clixml event records the same way Get-WinEvent -FilterHashtable would, so the rest of the script can treat them like a live query
+#>
+function Select-ClixmlEvents
+{
+    param(
+        [hashtable]$FilterHashtable ,
+        [switch]$Oldest ,
+        [int]$MaxEvents = 0 ,
+        [string]$Computer
+    )
+
+    $results = $script:clixmlEvents
+
+    if( $FilterHashtable -and $FilterHashtable.ContainsKey( 'Id' ) )
+    {
+        [int[]]$ids = @( $FilterHashtable[ 'Id' ] )
+        $results = @( $results.Where( { $_.Id -in $ids } ) )
+    }
+    if( $FilterHashtable -and $FilterHashtable[ 'StartTime' ] )
+    {
+        [datetime]$startTime = $FilterHashtable[ 'StartTime' ]
+        $results = @( $results.Where( { $_.TimeCreated -ge $startTime } ) )
+    }
+    if( $FilterHashtable -and $FilterHashtable[ 'EndTime' ] )
+    {
+        [datetime]$endTime = $FilterHashtable[ 'EndTime' ]
+        $results = @( $results.Where( { $_.TimeCreated -le $endTime } ) )
+    }
+    if( -Not [string]::IsNullOrEmpty( $Computer ) )
+    {
+        $results = @( $results.Where( { $_.MachineName -eq $Computer -or ( $_.MachineName -split '\.' )[0] -eq $Computer } ) )
+    }
+
+    ## Get-WinEvent returns newest first by default, oldest first with -Oldest
+    if( $Oldest )
+    {
+        $results = @( $results | Sort-Object -Property TimeCreated )
+    }
+    else
+    {
+        $results = @( $results | Sort-Object -Property TimeCreated -Descending )
+    }
+
+    if( $MaxEvents -gt 0 )
+    {
+        $results = @( $results | Select-Object -First $MaxEvents )
+    }
+
+    $results
+}
+
+<#
+.SYNOPSIS
+    Single point for getting process events: reads from the imported clixml when -eventClixml was used, otherwise queries the event log via Get-WinEvent
+#>
+function Get-ProcessEvents
+{
+    [CmdletBinding()]
+    param(
+        [hashtable]$RemoteParam = @{} ,
+        [hashtable]$FilterHashtable ,
+        [switch]$Oldest ,
+        [int]$MaxEvents = 0 ,
+        [string]$Computer ,
+        [switch]$CaptureError    ## when set, the error output of the live query is stored in $script:eventError for the auditing-enabled diagnostics
+    )
+
+    if( $null -ne $script:clixmlEvents )
+    {
+        if( $CaptureError )
+        {
+            $script:eventError = @()
+        }
+        Select-ClixmlEvents -FilterHashtable $FilterHashtable -Oldest:$Oldest -MaxEvents $MaxEvents -Computer $Computer
+    }
+    else
+    {
+        [hashtable]$params = @{ 'FilterHashtable' = $FilterHashtable ; 'ErrorAction' = 'SilentlyContinue' }
+        ForEach( $remoteEntry in $RemoteParam.GetEnumerator() )
+        {
+            $params[ $remoteEntry.Key ] = $remoteEntry.Value
+        }
+        if( $Oldest )          { $params[ 'Oldest' ] = $true }
+        if( $MaxEvents -gt 0 ) { $params[ 'MaxEvents' ] = $MaxEvents }
+
+        $localEventError = $null
+        Get-WinEvent @params -ErrorVariable 'localEventError'
+        if( $CaptureError )
+        {
+            $script:eventError = $localEventError
+        }
+    }
+}
+
 [hashtable]$startEventFilter = @{
     'Id' = 4688
 }
 
 [int]$secondsAgo = 0
 
-if( ! [string]::IsNullOrEmpty( $last ) )
+if( -Not [string]::IsNullOrEmpty( $last ) )
 {
     ## see what last character is as will tell us what units to work with
     [int]$multiplier = 0
@@ -2637,7 +3117,7 @@ if( $PSBoundParameters[ 'logonOf' ] )
         Throw "Cannot use -logonOf with -computers"
     }
 
-    if( ! ( ([System.Management.Automation.PSTypeName]'Win32.Secure32').Type ) )
+    if( -Not ( ([System.Management.Automation.PSTypeName]'Win32.Secure32').Type ) )
     {
         Add-Type -MemberDefinition $LSADefinitions -Name 'Secure32' -Namespace 'Win32' -UsingNamespace System.Text -Debug:$false
     }
@@ -2651,7 +3131,7 @@ if( $PSBoundParameters[ 'logonOf' ] )
     {
         Write-Error "LsaEnumerateLogonSessions failed with error $ntStatus"
     }
-    elseif( ! $count )
+    elseif( -Not $count )
     {
         Write-Error "No sessions returned by LsaEnumerateLogonSessions"
     }
@@ -2669,7 +3149,7 @@ if( $PSBoundParameters[ 'logonOf' ] )
             $sessionData = [IntPtr]::Zero
             $ntStatus = [Win32.Secure32]::LsaGetLogonSessionData( $iter , [ref]$sessionData )
 
-            if( ! $ntStatus -and $sessionData -ne [IntPtr]::Zero )
+            if( -Not $ntStatus -and $sessionData -ne [IntPtr]::Zero )
             {
                 $data = [System.Runtime.InteropServices.Marshal]::PtrToStructure( $sessionData , [type][Win32.Secure32+SECURITY_LOGON_SESSION_DATA] )
 
@@ -2690,7 +3170,7 @@ if( $PSBoundParameters[ 'logonOf' ] )
                         $secType = 'Unknown'
                     }
 
-                    if( ! $earliestSession -or $loginTime -lt $earliestSession )
+                    if( -Not $earliestSession -or $loginTime -lt $earliestSession )
                     {
                         $earliestSession = $loginTime
                     }
@@ -2801,7 +3281,7 @@ if( $PSBoundParameters[ 'duration' ] )
     {
         Throw 'Cannot use both -duration and -end'
     }
-    if( ! $startEventFilter[ 'StartTime' ] )
+    if( -Not $startEventFilter[ 'StartTime' ] )
     {
         Throw 'Must specify -start when using -duration'
     }
@@ -2878,6 +3358,52 @@ if( $notParents -and $notParents.Count -and $notParents[0].IndexOf( ',' ) -ge 0 
     $notParents = $notParents -split ','
 }
 
+## -eventClixml : read previously exported Get-WinEvent records and process them offline instead of querying an event log
+if( $PSBoundParameters[ 'eventClixml' ] )
+{
+    if( $PSBoundParameters[ 'eventLog' ] )
+    {
+        Throw 'Cannot use both -eventClixml and -eventLog'
+    }
+    if( -Not ( Test-Path -LiteralPath $eventClixml -PathType Leaf ) )
+    {
+        Throw "clixml file `"$eventClixml`" does not exist"
+    }
+
+    Write-Verbose -Message "$(Get-Date -Format G): importing events from clixml `"$eventClixml`""
+    try
+    {
+        $script:clixmlEvents = @( Import-Clixml -LiteralPath $eventClixml )
+    }
+    catch
+    {
+        Throw "Failed to import clixml file `"$eventClixml`" : $_"
+    }
+
+    if( -Not $script:clixmlEvents -or $script:clixmlEvents.Count -eq 0 )
+    {
+        Throw "No events were imported from `"$eventClixml`""
+    }
+    ## sanity check that these look like Get-WinEvent records
+    if( $null -eq $script:clixmlEvents[0].PSObject.Properties[ 'TimeCreated' ] -or $null -eq $script:clixmlEvents[0].PSObject.Properties[ 'Properties' ] )
+    {
+        Throw "`"$eventClixml`" does not look like exported Get-WinEvent output (events have no TimeCreated / Properties)"
+    }
+
+    Write-Verbose -Message "$(Get-Date -Format G): imported $($script:clixmlEvents.Count) events from clixml"
+
+    ## report on the machine(s) that produced the events rather than the local machine
+    [string[]]$clixmlMachines = @( $script:clixmlEvents | Select-Object -ExpandProperty MachineName -Unique | ForEach-Object { ( $_ -split '\.' )[0] } | Where-Object { -Not [string]::IsNullOrEmpty( $_ ) } | Select-Object -Unique )
+    if( $clixmlMachines -and $clixmlMachines.Count )
+    {
+        if( $PSBoundParameters[ 'computers' ] )
+        {
+            Write-Warning "Ignoring -computers because -eventClixml was specified; using machine(s) from the file: $($clixmlMachines -join ', ')"
+        }
+        $computers = $clixmlMachines
+    }
+}
+
 [array]$processes = @( ForEach( $computer in $computers )
 {
     if( $computer -eq '.' )
@@ -2891,16 +3417,21 @@ if( $notParents -and $notParents.Count -and $notParents[0].IndexOf( ',' ) -ge 0 
     [string]$machineAccount = $computer + '$'
 
     [hashtable]$remoteParam = @{}
-    if( $computer -ne '.' -and $computer -ne $env:COMPUTERNAME )
+    ## When reading from clixml we never query the remote machine, so keep remoteParam empty even though the event machine differs from the local one
+    if( $null -eq $script:clixmlEvents -and $computer -ne '.' -and $computer -ne $env:COMPUTERNAME )
     {
         $remoteParam.Add( 'ComputerName' , $computer )
     }
-    
+
     [hashtable]$systemAccounts = @{}
 
-    ## if cross referencing to crashes, get that data
+    ## if cross referencing to crashes, get that data (not available when reading events offline from clixml)
     [array]$processCrashes = $null
-    if( $PSBoundParameters[ 'crashes' ] )
+    if( $PSBoundParameters[ 'crashes' ] -and $null -ne $script:clixmlEvents )
+    {
+        Write-Warning 'Ignoring -crashes because crash events are not available when reading from -eventClixml'
+    }
+    elseif( $PSBoundParameters[ 'crashes' ] )
     {
         [hashtable]$crashParameters = @{ 'Providername' = 'Windows Error Reporting' ; Id = 1001 }
         if( $startEventFilter[ 'StartTime' ] )
@@ -2911,17 +3442,17 @@ if( $notParents -and $notParents.Count -and $notParents[0].IndexOf( ',' ) -ge 0 
         {
             $crashParameters.Add( 'EndTime' , $startEventFilter.EndTime )
         }
-        $processCrashes = @( Get-WinEvent -FilterHashtable $crashParameters -ErrorAction SilentlyContinue | Where-Object { ! $_.processNames -or ! $_.processNames.Count -or [system.io.path]::GetFileNameWithoutExtension( $_.Properties[5].Value ) -in $processNames } )
+        $processCrashes = @( Get-WinEvent -FilterHashtable $crashParameters -ErrorAction SilentlyContinue | Where-Object { -Not $_.processNames -or -Not $_.processNames.Count -or [system.io.path]::GetFileNameWithoutExtension( $_.Properties[5].Value ) -in $processNames } )
 
         Write-Verbose "Got $($processCrashes.Count) process crashes on $computer"
     }
 
-    ## If using event log file and -last then we need to get the date of the newest event as -last will be relative to that
-    if( $PSBoundParameters[ 'last' ] -and $PSBoundParameters[ 'eventLog' ] )
+    ## If using a saved event log file or clixml and -last then we need to get the date of the newest event as -last will be relative to that
+    if( $PSBoundParameters[ 'last' ] -and ( $PSBoundParameters[ 'eventLog' ] -or $PSBoundParameters[ 'eventClixml' ] ) )
     {
         ## Remove start time from hash table
         $startEventFilter.Remove( 'StartTime' )
-        $latestEventHere = Get-WinEvent @remoteParam -FilterHashtable $startEventFilter -ErrorAction SilentlyContinue -MaxEvents 1
+        $latestEventHere = Get-ProcessEvents -RemoteParam $remoteParam -FilterHashtable $startEventFilter -MaxEvents 1 -Computer $computer
         if( $latestEventHere )
         {
             $startEventFilter.Add( 'StartTime' , $latestEventHere.TimeCreated.AddSeconds( - $secondsAgo ) )
@@ -2931,8 +3462,8 @@ if( $notParents -and $notParents.Count -and $notParents[0].IndexOf( ',' ) -ge 0 
     ## Get Oldest event before we filter on date so can report oldest
     Write-Verbose -Message "$(Get-Date -Format G): getting oldest start event"
     $earliestEvent = $null
-    $earliestEventHere = Get-WinEvent @remoteParam -FilterHashtable $startEventFilter -Oldest -ErrorAction SilentlyContinue -MaxEvents 1
-    if( ! $earliestEvent -or $earliestEventHere -lt $earliestEvent )
+    $earliestEventHere = Get-ProcessEvents -RemoteParam $remoteParam -FilterHashtable $startEventFilter -Oldest -MaxEvents 1 -Computer $computer
+    if( -Not $earliestEvent -or $earliestEventHere -lt $earliestEvent )
     {
         $earliestEvent = $earliestEventHere
     }
@@ -2983,7 +3514,7 @@ if( $notParents -and $notParents.Count -and $notParents[0].IndexOf( ',' ) -ge 0 
         [int]$multiplePids = 0
 
         [hashtable]$endEvents = @{}
-        if( ! $noStop -and ! $summary )
+        if( -Not $noStop -and -Not $summary )
         {
             [hashtable]$stopEventFilter = $startEventFilter.Clone()
             $stopEventFilter[ 'Id' ] = 4689
@@ -2996,10 +3527,10 @@ if( $notParents -and $notParents.Count -and $notParents[0].IndexOf( ',' ) -ge 0 
 
             Write-Verbose -Message "$(Get-Date -Format G): getting termination events"
 
-            Get-WinEvent @remoteParam -FilterHashtable $stopEventFilter -Oldest -ErrorAction SilentlyContinue | . { Process `
+            Get-ProcessEvents -RemoteParam $remoteParam -FilterHashtable $stopEventFilter -Oldest -Computer $computer | . { Process `
             {
                 $event = $_
-                if( ( !$PSBoundParameters[ 'username' ] -or $event.Properties[ $endSubjectUserName ].Value -match $username ) )
+                if( ( -Not $PSBoundParameters[ 'username' ] -or $event.Properties[ $endSubjectUserName ].Value -match $username ) )
                 {
                     [bool]$include = $true
                     if( $PSBoundParameters[ 'processNames' ] -and $processNames.Count )
@@ -3020,7 +3551,7 @@ if( $notParents -and $notParents.Count -and $notParents[0].IndexOf( ',' ) -ge 0 
                     }
                     if( $PSBoundParameters[ 'notProcessNames' ] -and $notProcessNames.Count )
                     {
-                        if( ! $processNames -or ! $processNames.Count )
+                        if( -Not $processNames -or -Not $processNames.Count )
                         {
                             $include = $true
                         }
@@ -3069,7 +3600,12 @@ if( $notParents -and $notParents.Count -and $notParents[0].IndexOf( ',' ) -ge 0 
         Write-Verbose "Got $($endEvents.Count) + $multiplePids end events from $computer"
 
         [hashtable]$runningProcesses = @{}
-        if( $remoteParam.Count )
+        if( $null -ne $script:clixmlEvents )
+        {
+            ## reading events offline - we cannot (and should not) correlate against live running processes on another machine at another time
+            $processes = @()
+        }
+        elseif( $remoteParam.Count )
         {
             $processes = @( Invoke-Command @remoteParam -ScriptBlock { Get-Process -IncludeUserName } )
         }
@@ -3077,18 +3613,18 @@ if( $notParents -and $notParents.Count -and $notParents[0].IndexOf( ',' ) -ge 0 
         {
             $processes = @( Get-Process -IncludeUserName )
         }
-    
+
         $bootTime = $null
 
-        ## Don't cache if saved event log not for this machine 
-        if( ( $earliestEventHere -and ( $earliestEventHere.MachineName -eq $computer -or ( $earliestEventHere.MachineName -split '\.' )[0] -eq $computer ) ) )
+        ## Don't cache if saved event log not for this machine, and never when reading offline from clixml
+        if( $null -eq $script:clixmlEvents -and ( $earliestEventHere -and ( $earliestEventHere.MachineName -eq $computer -or ( $earliestEventHere.MachineName -split '\.' )[0] -eq $computer ) ) )
         {
             ## get the boot time so we can add a column relative to it and also check a process start is after latest boot otherwise LSASS won't have login details for it
             $bootTime = Get-CimInstance @remoteParam -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue | Select-Object -ExpandProperty LastBootupTime
     
             ForEach( $process in $processes )
             {
-                if( ! $bootTime -or $process.StartTime -ge $bootTime )
+                if( -Not $bootTime -or $process.StartTime -ge $bootTime )
                 {
                     $runningProcesses.Add( [int]$process.Id , $process )
                 }
@@ -3098,11 +3634,11 @@ if( $notParents -and $notParents.Count -and $notParents[0].IndexOf( ',' ) -ge 0 
         Write-Verbose -Message "$(Get-Date -Format G): processing start events"
 
         ## Find all process starts then we'll look for the corresponding stops
-        Get-WinEvent @remoteParam -FilterHashtable $startEventFilter -Oldest -ErrorAction SilentlyContinue -ErrorVariable 'eventError' | . { Process `
+        Get-ProcessEvents -RemoteParam $remoteParam -FilterHashtable $startEventFilter -Oldest -Computer $computer -CaptureError | . { Process `
         {
             $event = $_
-            if( ( ! $username -or $event.Properties[ 1 ].Value -match $username ) -and ( ! $excludeSystem -or ( $event.Properties[ 1 ].Value -ne $machineAccount `
-                -and $event.Properties[ 1 ].Value -ne '-' )) -and ( ! $elevated -or $event.Properties[ 6 ].Value -eq '%%1937' ) -and ( ! $pids -or $pids -contains $event.Properties[ 4 ].Value ) )
+            if( ( -Not $username -or $event.Properties[ 1 ].Value -match $username ) -and ( -Not $excludeSystem -or ( $event.Properties[ 1 ].Value -ne $machineAccount `
+                -and $event.Properties[ 1 ].Value -ne '-' )) -and ( -Not $elevated -or $event.Properties[ 6 ].Value -eq '%%1937' ) -and ( -Not $pids -or $pids -contains $event.Properties[ 4 ].Value ) )
             {
                 [bool]$include = $true
                 if( $processNames -and $processNames.Count )
@@ -3125,7 +3661,7 @@ if( $notParents -and $notParents.Count -and $notParents[0].IndexOf( ',' ) -ge 0 
                 #>
                 if( $notProcessNames -and $notProcessNames.Count )
                 {
-                    if( ! $processNames -or ! $processNames.Count )
+                    if( -Not $processNames -or -Not $processNames.Count )
                     {
                         $include = $true
                     }
@@ -3180,7 +3716,7 @@ if( $notParents -and $notParents.Count -and $notParents[0].IndexOf( ',' ) -ge 0 
                     if( $started[ 'SubjectUserName' ] -eq '-' )
                     {
                         ## This query has been found to be very slow (45s) on some systems so only call it if we need to use it
-                        if( ! $systemAccounts -or ! $systemAccounts.Count )
+                        if( -Not $systemAccounts -or -Not $systemAccounts.Count )
                         {
                             if( $systemAccountRetries -gt 0 )
                             {
@@ -3201,7 +3737,7 @@ if( $notParents -and $notParents.Count -and $notParents[0].IndexOf( ',' ) -ge 0 
                     }
 
                     ## now find corresponding termination event
-                    if( ! $noStop -and ! $summary )
+                    if( -Not $noStop -and -Not $summary )
                     {
                         $terminate = $endEvents[ [int]$started.NewProcessId ]
                     }
@@ -3227,7 +3763,7 @@ if( $notParents -and $notParents.Count -and $notParents[0].IndexOf( ',' ) -ge 0 
                             {
                                 Write-Error $_
                             }
-                        } while( ! $thisTerminate -and (++$index) -lt $terminate.Count )
+                        } while( -Not $thisTerminate -and (++$index) -lt $terminate.Count )
 
                         if( $thisTerminate )
                         {
@@ -3264,7 +3800,7 @@ if( $notParents -and $notParents.Count -and $notParents[0].IndexOf( ',' ) -ge 0 
                             'Crashed' = $crashed }
                         ## Tag the terminate event as being used so we can pull out those which aren't later
                         $blah = Add-Member -InputObject $terminate -MemberType NoteProperty -Name StartSeen -Value $started -PassThru
-                        if( ! $blah )
+                        if( -Not $blah )
                         {
                             $_
                         }
@@ -3284,21 +3820,21 @@ if( $notParents -and $notParents.Count -and $notParents[0].IndexOf( ',' ) -ge 0 
                     }
 
 
-                    if( ! $crashed -and $started.NewProcessName -match '\\werfault\.exe\W\-p\s*(\d+)' )
+                    if( -Not $crashed -and $started.NewProcessName -match '\\werfault\.exe\W\-p\s*(\d+)' )
                     {
                         ## if werfault then find the pid to the -p argument
                     }
 
                     [bool]$excluded = $false
 
-                    if( ! $noFileInfo )
+                    if( -Not $noFileInfo )
                     {
                         $excluded = Get-FileInfo -started ([ref]$started)
                     }
 
-                    if( ! $excluded )
+                    if( -Not $excluded )
                     {
-                        if( ! $terminate -and ! $PSBoundParameters[ 'eventLog' ] ) ## probably still running
+                        if( -Not $terminate -and -Not $PSBoundParameters[ 'eventLog' ] ) ## probably still running
                         {
                             $existing = $runningProcesses[ [int]$started.NewProcessId ]
                             if( $existing )
@@ -3310,7 +3846,7 @@ if( $notParents -and $notParents.Count -and $notParents[0].IndexOf( ',' ) -ge 0 
                                     $started.Add( 'User Name Now' , $existing.UserName )
                                 }
                             }
-                            elseif( ! $noStop -and ! $summary )
+                            elseif( -Not $noStop -and -Not $summary )
                             {
                                 Write-Warning "Cannot find process terminated event for pid $($started.NewProcessId) ($($started.NewProcessName)) started at $(Get-Date -Date $started.start -Format G) and not currently running"
                                 ## TODO might it be because it crashed and werfault took over?
@@ -3319,7 +3855,7 @@ if( $notParents -and $notParents.Count -and $notParents[0].IndexOf( ',' ) -ge 0 
 
                         ## check on same computer and logon after last boot othwerwise LSASS won't have it
                         $theLogon = $null
-                        if( $logonTimes -and  ( $earliestEventHere -and ( $earliestEventHere.MachineName -eq $computer -or ( $earliestEventHere.MachineName -split '\.' )[0] -eq $computer ) ) -and ( ! $bootTime -or $started.Start -ge $bootTime ) )
+                        if( $logonTimes -and  ( $earliestEventHere -and ( $earliestEventHere.MachineName -eq $computer -or ( $earliestEventHere.MachineName -split '\.' )[0] -eq $computer ) ) -and ( -Not $bootTime -or $started.Start -ge $bootTime ) )
                         {
                             ## get the logon time so we can add a column relative to it
                             $logonTime = $null
@@ -3346,7 +3882,7 @@ if( $notParents -and $notParents.Count -and $notParents[0].IndexOf( ',' ) -ge 0 
                                 {
                                     $theLogon -eq $thisLogon
                                 }
-                                if( ! $theLogon )
+                                if( -Not $theLogon )
                                 {
                                     Write-Warning "Couldn't find logon for user $($started.SubjectDomainName)\$($started.SubjectUserName) for process $($started.NewProcessId) started @ $(Get-Date -Date $started.Start -Format G)"
                                 }
@@ -3369,7 +3905,7 @@ if( $notParents -and $notParents.Count -and $notParents[0].IndexOf( ',' ) -ge 0 
         {
             [array]$notSeenStartEvents= @( if( $endEvent.Value.GetType().Name -eq 'ArrayList' )
             {
-                $endEvent.Value | Where-Object { ! $_.PSObject.Properties[ 'StartSeen' ] }
+                $endEvent.Value | Where-Object { -Not $_.PSObject.Properties[ 'StartSeen' ] }
             }
             else
             {
@@ -3404,7 +3940,7 @@ if( $notParents -and $notParents.Count -and $notParents[0].IndexOf( ',' ) -ge 0 
                         }
                         if( $PSBoundParameters[ 'notProcessNames' ] -and $notProcessNames.Count )
                         {
-                            if( ! $processNames -or ! $processNames.Count )
+                            if( -Not $processNames -or -Not $processNames.Count )
                             {
                                 $include = $true
                             }
@@ -3445,12 +3981,12 @@ if( $notParents -and $notParents.Count -and $notParents[0].IndexOf( ',' ) -ge 0 
                                 'Crashed' = $crashed }
 
                             [bool]$excluded = $false
-                            if( ! $noFileInfo )
+                            if( -Not $noFileInfo )
                             {
                                 $excluded = Get-FileInfo -started ([ref]$started )
                             }
                     
-                            if( ! $excluded )
+                            if( -Not $excluded )
                             {
                                 [pscustomobject]$started
                             }
@@ -3489,9 +4025,33 @@ if( $PSBoundParameters[ 'username' ] )
 {
     $status += " matching user `"$username`""
 }
+## if -last was used, say it in words ("in the last 10 minutes") rather than only a to-the-second from-timestamp
+[string]$lastFriendly = $null
+if( -Not [string]::IsNullOrEmpty( $last ) )
+{
+    [string]$unitName = switch( $last[-1] )
+    {
+        's' { 'second' }
+        'm' { 'minute' }
+        'h' { 'hour' }
+        'd' { 'day' }
+        'w' { 'week' }
+        'y' { 'year' }
+        default { $null }
+    }
+    if( $unitName )
+    {
+        $number = if( $last.Length -le 1 ) { 1 } else { $last.Substring( 0 , $last.Length - 1 ) -as [decimal] }
+        if( $null -eq $number ) { $number = 1 }
+        $lastFriendly = "in the last $number $unitName$(if( $number -ne 1 ) { 's' })"
+        $status += " $lastFriendly"
+    }
+}
 if( $startEventFilter[ 'StartTime' ] )
 {
-    $status += " from $(Get-Date -Date $startEventFilter[ 'StartTime' ] -Format G)"
+    ## with a friendly "in the last ..." already shown, add the absolute start in brackets; otherwise show it plainly
+    if( $lastFriendly ) { $status += " (from $(Get-Date -Date $startEventFilter[ 'StartTime' ] -Format G))" }
+    else                { $status += " from $(Get-Date -Date $startEventFilter[ 'StartTime' ] -Format G)" }
 }
 if( $startEventFilter[ 'EndTime' ] )
 {
@@ -3516,9 +4076,9 @@ if( $listSessions )
     }
 }
 
-if( ! $processes.Count )
+if( -Not $processes.Count )
 {
-    if( ! $listSessions )
+    if( -Not $listSessions )
     {
         Write-Warning "No matching process start events found$status"
     }
@@ -3597,7 +4157,7 @@ else
     $headings += @( @{n='Process';e={$_.NewProcessName}} , @{n='PID';e={$_.NewProcessId}} , `
         'CommandLine' , @{n='Parent Process';e={$_.ParentProcessName}} , 'SubjectLogonId' , @{n='Parent PID';e={$_.ProcessId}} , @{n='Elevated';e={$(if( $_.TokenElevationType -eq '%%1937' ) { 'Yes' } else { 'No' } )}} ,`
         @{n='Start';e={('{0}.{1}' -f (Get-Date -Date $_.start -Format G) , $_.start.Millisecond)}} )
-    if( ! $nostop )
+    if( -Not $nostop )
     {
         $headings += @( @{n='End';e={('{0}.{1}' -f (Get-Date -Date $_.end -Format G) , $_.end.Millisecond)}} , 'Duration' ,  @{n='Exit Code';e={if( $_.'Exit Code' -ne $null ) { '0x{0:x}' -f $_.'Exit Code'}}} )
         if( $crashes )
@@ -3605,7 +4165,7 @@ else
             $headings += @( 'Crashed' )
         }
     }
-    if( ! $noFileInfo )
+    if( -Not $noFileInfo )
     {
         $headings += @( 'Exe Created' , 'Exe Modified' , 'Exe File Owner' , 'Exe Signed' , 'Exe Vendor' , 'Exe Company' , 'Exe File Version' , 'Exe Product Version' )
     }
