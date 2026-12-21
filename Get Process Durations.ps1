@@ -79,6 +79,14 @@
     27/11/2026  GRL   Added a Logins button to the no-parameters options window that lists interactive logon sessions (LSA), time sorted, with seconds-before (default 15) and seconds-after (default 180) boxes, and runs the script against the chosen logon
     27/11/2026  GRL   Embedded a bubbling test tube icon that is shown in the taskbar / title bar of the WPF windows (options window, process tree window and details dialog)
     01/12/2026  GRL   Added -eventClixml to process events read from a clixml export of Get-WinEvent (offline analysis); the reporting machine(s) are taken from the file
+    21/12/2026  GRL   Added an Events section to the no-parameters options window to choose a clixml file of exported events, which runs the script with -eventClixml
+    21/12/2026  GRL   Added a Dark mode button to the no-parameters options window (and its Logins window), sharing the -treeWindow dark mode setting in HKCU
+    21/12/2026  GRL   Added -credential, passed to Get-WinEvent, and a Credential button on the no-parameters options window to set it
+    21/12/2026  GRL   Remote file info, process and CIM queries now reuse one PowerShell session and one CIM session per computer, created with -credential if given
+    21/12/2026  GRL   Fixed remote file info - the path was null as $using: of the [ref] parameter sent the reference, and company/version details were lost
+    21/12/2026  GRL   Dates in the -treeWindow process details (e.g. Exe Created / Exe Modified, start, end) are shown in the current locale rather than US format
+    21/12/2026  GRL   The -treeWindow process details label Duration as "Duration (s)"
+    21/12/2026  GRL   Added -useSSL and -skipCertificateChecks for the remote sessions, and tick boxes for them in the options window's Credential dialog
 #>
 
 <#
@@ -106,6 +114,20 @@ The path to an event log file containing saved events
 
 The path to a clixml file previously produced by exporting Get-WinEvent output, e.g. Get-WinEvent -FilterHashtable @{ LogName = 'Security' ; Id = 4688,4689 } | Export-Clixml events.clixml
 The events are read from the file and processed offline instead of querying a live or saved event log. Cannot be combined with -eventLog. The machine(s) to report on are taken from the events in the file, so -computers is ignored.
+
+.PARAMETER credential
+
+A credential, e.g. from Get-Credential, passed via -Credential to Get-WinEvent when querying the event logs, locally or on -computers.
+For remote -computers it is also used for the file information, running process and CIM queries, which go through one PowerShell
+session and one CIM session per computer, created when first needed and closed when finished.
+
+.PARAMETER useSSL
+
+The remote PowerShell and CIM sessions to -computers use WinRM over HTTPS (port 5986). Not used by Get-WinEvent, which uses RPC.
+
+.PARAMETER skipCertificateChecks
+
+With -useSSL, do not check the remote computer's certificate issuer, name or revocation (New-PSSessionOption -SkipCACheck -SkipCNCheck -SkipRevocationCheck)
 
 .PARAMETER noStop
 
@@ -317,6 +339,9 @@ Param
     [string[]]$parents ,
     [string[]]$notParents ,
     [string[]]$computers = @( $env:COMPUTERNAME ) ,
+    [System.Management.Automation.PSCredential]$credential ,
+    [switch]$useSSL ,
+    [switch]$skipCertificateChecks ,
     [int]$systemAccountRetries = 3 ,
     [switch]$elevated ,
     [switch]$notSigned ,
@@ -452,35 +477,44 @@ Function Get-FileInfo
 
     if( -Not ( $exeProperties = $fileProperties[ $started.Value.NewProcessName ] ) )
     {
-        if( $remoteParam.Count )
+        [string]$exePath = $started.Value.NewProcessName   ## plain string for $using: - $started is a [ref] so $using:started arrives remotely as the reference, not the hashtable
+        [hashtable]$invokeParam = @{}
+        if( $remoteParam.Count -and $exePath )
         {
-            if( $result = Invoke-Command @remoteParam -ScriptBlock { Get-ItemProperty -Path $($using:started).NewProcessName -ErrorAction SilentlyContinue } )
-            {
-                ## This is a deserialised object which doesn't seem to persist new properties added so we will make a local copy
-                $exeProperties = New-Object -TypeName 'PSCustomObject'
-                $result.PSObject.Properties | Where-Object MemberType -Match 'property$' | Foreach-ObjectFast `
+            $invokeParam = Get-RemoteInvokeParameters -computer $remoteParam[ 'ComputerName' ]   ## reuses the computer's remote session
+        }
+        if( $invokeParam.Count )
+        {
+            ## VersionInfo is flattened to a string by remoting serialisation (which has no CompanyName or ProductName in it) so the
+            ## version fields used are returned as top level properties and put back into a VersionInfo object here
+            if( $result = Invoke-Command @invokeParam -ScriptBlock {
+                if( $file = Get-Item -LiteralPath $using:exePath -ErrorAction SilentlyContinue )
                 {
-                    if( $_.Name -eq 'VersionInfo' ) ## has been flattened into a string so need to unflatten
-                    {
-                        [int]$added = 0
-                        $versionInfo = New-Object -TypeName 'PSCustomObject'
-                        $_.Value -split "`n" | Foreach-ObjectFast `
-                        {
-                            [string[]]$split = $_ -split ':',2 ## will be : in file names so only split on first
-                            if( $split -and $split.Count -eq 2 )
-                            {
-                                Add-Member -InputObject $versionInfo -MemberType NoteProperty -Name $split[0] -Value ($split[1]).Trim()
-                                $added++
-                            }
-                        }
-                        if( $added )
-                        {
-                            Add-Member -InputObject $exeProperties -MemberType NoteProperty -Name VersionInfo -Value $versionInfo 
-                        }
+                    [pscustomobject]@{
+                        FullName        = $file.FullName
+                        Length          = $file.Length
+                        CreationTime    = $file.CreationTime
+                        LastWriteTime   = $file.LastWriteTime
+                        CompanyName     = $file.VersionInfo.CompanyName
+                        ProductName     = $file.VersionInfo.ProductName
+                        FileDescription = $file.VersionInfo.FileDescription
+                        FileVersion     = $file.VersionInfo.FileVersion
+                        ProductVersion  = $file.VersionInfo.ProductVersion
                     }
-                    else
-                    {
-                        Add-Member -InputObject $exeProperties -MemberType NoteProperty -Name $_.Name -Value $_.Value
+                } } )
+            {
+                ## local copy as properties added to a deserialised object don't seem to persist
+                $exeProperties = [pscustomobject]@{
+                    FullName      = $result.FullName
+                    Length        = $result.Length
+                    CreationTime  = $result.CreationTime
+                    LastWriteTime = $result.LastWriteTime
+                    VersionInfo   = [pscustomobject]@{
+                        CompanyName     = $result.CompanyName
+                        ProductName     = $result.ProductName
+                        FileDescription = $result.FileDescription
+                        FileVersion     = $result.FileVersion
+                        ProductVersion  = $result.ProductVersion
                     }
                 }
             }
@@ -493,9 +527,10 @@ Function Get-FileInfo
         {  
             try
             {
-                if( $remoteParam.Count )
+                if( $invokeParam.Count )
                 {
-                    $signature = Invoke-Command @remoteParam -ScriptBlock { Get-AuthenticodeSignature -FilePath $($using:exeProperties).FullName -ErrorAction SilentlyContinue }
+                    [string]$exeFullName = $exeProperties.FullName
+                    $signature = Invoke-Command @invokeParam -ScriptBlock { Get-AuthenticodeSignature -LiteralPath $using:exeFullName -ErrorAction SilentlyContinue }
                 }
                 else
                 {
@@ -506,9 +541,9 @@ Function Get-FileInfo
             {
                 $signature = $null
             }
-            if( $remoteParam.Count )
+            if( $invokeParam.Count )
             {
-                $owner = Invoke-Command @remoteParam -ScriptBlock {  Get-Acl -Path $($using:started).NewProcessName -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Owner }
+                $owner = Invoke-Command @invokeParam -ScriptBlock { Get-Acl -LiteralPath $using:exePath -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Owner }
             }
             else
             {
@@ -882,6 +917,137 @@ Function Build-SavedTreeNodes
     $result   ## emit unrolled; every caller wraps the result in @( ) and iterates it
 }
 
+## Theme shared by the tree window and the options window, which each run in their own STA runspace so are passed these.
+## Control styles for both windows. They colour themselves entirely from DynamicResource brushes (WinBg, Fg,
+## PanelBg, etc.) that Set-WindowTheme supplies from code, so flipping the theme at runtime recolours everything live.
+## Kept free of $ and backticks so it can be dropped verbatim into the (double-quoted) window XAML here-strings.
+[string]$themeXaml = @'
+<Style TargetType="{x:Type TextBox}">
+  <Setter Property="Background" Value="{DynamicResource TextBoxBg}"/>
+  <Setter Property="Foreground" Value="{DynamicResource Fg}"/>
+  <Setter Property="CaretBrush" Value="{DynamicResource Fg}"/>
+  <Setter Property="BorderBrush" Value="{DynamicResource PanelBorder}"/>
+  <Setter Property="Padding" Value="2,1,2,1"/>
+</Style>
+<Style TargetType="{x:Type PasswordBox}">
+  <Setter Property="Background" Value="{DynamicResource TextBoxBg}"/>
+  <Setter Property="Foreground" Value="{DynamicResource Fg}"/>
+  <Setter Property="CaretBrush" Value="{DynamicResource Fg}"/>
+  <Setter Property="BorderBrush" Value="{DynamicResource PanelBorder}"/>
+  <Setter Property="Padding" Value="2,1,2,1"/>
+</Style>
+<Style TargetType="{x:Type Button}">
+  <Setter Property="Foreground" Value="{DynamicResource Fg}"/>
+  <Setter Property="Background" Value="{DynamicResource ButtonBg}"/>
+  <Setter Property="BorderBrush" Value="{DynamicResource PanelBorder}"/>
+  <Setter Property="BorderThickness" Value="1"/>
+  <Setter Property="Template">
+    <Setter.Value>
+      <ControlTemplate TargetType="{x:Type Button}">
+        <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="2" SnapsToDevicePixels="True">
+          <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True">
+            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource ButtonHoverBg}"/>
+          </Trigger>
+          <Trigger Property="IsPressed" Value="True">
+            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource SelBg}"/>
+          </Trigger>
+          <Trigger Property="IsEnabled" Value="False">
+            <Setter Property="Opacity" Value="0.5"/>
+          </Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate>
+    </Setter.Value>
+  </Setter>
+</Style>
+<Style TargetType="{x:Type CheckBox}">
+  <Setter Property="Foreground" Value="{DynamicResource Fg}"/>
+</Style>
+<Style TargetType="{x:Type DataGridColumnHeader}">
+  <Setter Property="Background" Value="{DynamicResource PanelBg}"/>
+  <Setter Property="Foreground" Value="{DynamicResource Fg}"/>
+  <Setter Property="BorderBrush" Value="{DynamicResource PanelBorder}"/>
+  <Setter Property="BorderThickness" Value="0,0,1,1"/>
+  <Setter Property="Padding" Value="6,3,6,3"/>
+  <Setter Property="FontWeight" Value="Bold"/>
+</Style>
+<Style TargetType="{x:Type DataGridCell}">
+  <Setter Property="Background" Value="Transparent"/>
+  <Setter Property="Foreground" Value="{DynamicResource Fg}"/>
+  <Setter Property="BorderBrush" Value="Transparent"/>
+  <Setter Property="Template">
+    <Setter.Value>
+      <ControlTemplate TargetType="{x:Type DataGridCell}">
+        <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" Padding="4,2,4,2">
+          <ContentPresenter VerticalAlignment="Center"/>
+        </Border>
+      </ControlTemplate>
+    </Setter.Value>
+  </Setter>
+  <Style.Triggers>
+    <Trigger Property="IsSelected" Value="True">
+      <Setter Property="Background" Value="{DynamicResource SelBg}"/>
+      <Setter Property="Foreground" Value="{DynamicResource SelFg}"/>
+    </Trigger>
+  </Style.Triggers>
+</Style>
+'@
+
+## Dark mode preference, persisted in HKCU, and Set-WindowTheme which supplies the theme brushes. Dot sourced in each
+## window's runspace so both windows use the same colours and registry value
+[string]$themeCode = @'
+## The dark mode choice is remembered between runs under HKCU so the window opens in the last-used theme
+$script:darkModeRegPath = 'HKCU:\Software\guyleech\process durations'
+function Get-DarkModePreference
+{
+    try
+    {
+        $value = Get-ItemProperty -Path $script:darkModeRegPath -Name 'DarkMode' -ErrorAction Stop
+        [bool][int]$value.DarkMode
+    }
+    catch { $false }
+}
+function Set-DarkModePreference( [bool]$dark )
+{
+    try
+    {
+        if( -not ( Test-Path -Path $script:darkModeRegPath ) )
+        {
+            $null = New-Item -Path $script:darkModeRegPath -Force
+        }
+        Set-ItemProperty -Path $script:darkModeRegPath -Name 'DarkMode' -Value ([int][bool]$dark) -Type DWord
+    }
+    catch {}
+}
+
+## Current theme for the window and any details dialogs it opens. The windows reference their colours via DynamicResource
+## keys (WinBg, Fg, ...) and this function supplies the actual brushes from code, so toggling the theme recolours live.
+$script:darkMode = Get-DarkModePreference
+function Set-WindowTheme( $win , [bool]$dark )
+{
+    $colours = if( $dark )
+    {
+        @{ WinBg = '#1E1E1E' ; PanelBg = '#2D2D30' ; FilterBg = '#252526' ; Fg = '#E6E6E6' ; PanelBorder = '#3F3F46' ;
+           SelBg = '#094771' ; SelFg = '#FFFFFF' ; TrackBg = '#3A3A3D' ; ArrowFill = '#CCCCCC' ; TextBoxBg = '#333337' ;
+           GridLine = '#3F3F46' ; AltRowBg = '#262628' ; ButtonBg = '#3A3A3D' ; ButtonHoverBg = '#4A4A4F' ; InvalidBg = '#5A1D1D' }
+    }
+    else
+    {
+        @{ WinBg = '#FFFFFF' ; PanelBg = '#F0F0F0' ; FilterBg = '#FAFAFA' ; Fg = '#000000' ; PanelBorder = '#CCCCCC' ;
+           SelBg = '#CCE8FF' ; SelFg = '#000000' ; TrackBg = '#EEEEEE' ; ArrowFill = '#555555' ; TextBoxBg = '#FFFFFF' ;
+           GridLine = '#DDDDDD' ; AltRowBg = '#F7F7F7' ; ButtonBg = '#F5F5F5' ; ButtonHoverBg = '#E5F1FB' ; InvalidBg = '#FFE4E1' }
+    }
+    ForEach( $key in $colours.Keys )
+    {
+        $brush = [System.Windows.Media.SolidColorBrush]::new( [System.Windows.Media.ColorConverter]::ConvertFromString( $colours[ $key ] ) )
+        $brush.Freeze()
+        $win.Resources[ $key ] = $brush
+    }
+}
+'@
+
 Function Show-ProcessTreeWindow
 {
     <#
@@ -1030,7 +1196,13 @@ Function Show-ProcessTreeWindow
 
         ## every property of the underlying process, as name/value rows, for the double-click details dialog (includes CommandLine)
         [array]$details = @( $Process.PSObject.Properties | Where-Object { $_.Name -ne '_TreeId' } | Sort-Object -Property Name | ForEach-Object {
-            [pscustomobject]@{ Property = $_.Name ; Value = $(if( $null -ne $_.Value ) { [string]$_.Value } else { '' }) }
+            [pscustomobject]@{ Property = $(if( $_.Name -eq 'Duration' ) { 'Duration (s)' } else { $_.Name }) ; Value = $(
+                if( $null -eq $_.Value ) { '' }
+                elseif( $_.Value -is [datetime] )   ## [string] on a date uses the invariant (US) culture so format in the current locale, with milliseconds when there are any
+                {
+                    ( Get-Date -Date $_.Value -Format G ) + $(if( $_.Value.Millisecond ) { $_.Value.ToString( '.fff' ) })
+                }
+                else { [string]$_.Value } ) }
         } )
 
         [pscustomobject]@{
@@ -1115,76 +1287,6 @@ namespace ProcTree {
         <ColumnDefinition Width="$wExit"/>
         <ColumnDefinition Width="*" MinWidth="$tlMin"/>
 "@
-
-    ## Shared control styles for both windows. They colour themselves entirely from DynamicResource brushes (WinBg, Fg,
-    ## PanelBg, etc.) that Set-WindowTheme supplies from code, so flipping the theme at runtime recolours everything live.
-    ## Kept free of $ and backticks so it can be dropped verbatim into the (double-quoted) window XAML here-strings.
-    [string]$themeXaml = @'
-    <Style TargetType="{x:Type TextBox}">
-      <Setter Property="Background" Value="{DynamicResource TextBoxBg}"/>
-      <Setter Property="Foreground" Value="{DynamicResource Fg}"/>
-      <Setter Property="CaretBrush" Value="{DynamicResource Fg}"/>
-      <Setter Property="BorderBrush" Value="{DynamicResource PanelBorder}"/>
-      <Setter Property="Padding" Value="2,1,2,1"/>
-    </Style>
-    <Style TargetType="{x:Type Button}">
-      <Setter Property="Foreground" Value="{DynamicResource Fg}"/>
-      <Setter Property="Background" Value="{DynamicResource ButtonBg}"/>
-      <Setter Property="BorderBrush" Value="{DynamicResource PanelBorder}"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="Template">
-        <Setter.Value>
-          <ControlTemplate TargetType="{x:Type Button}">
-            <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="2" SnapsToDevicePixels="True">
-              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
-            </Border>
-            <ControlTemplate.Triggers>
-              <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource ButtonHoverBg}"/>
-              </Trigger>
-              <Trigger Property="IsPressed" Value="True">
-                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource SelBg}"/>
-              </Trigger>
-              <Trigger Property="IsEnabled" Value="False">
-                <Setter Property="Opacity" Value="0.5"/>
-              </Trigger>
-            </ControlTemplate.Triggers>
-          </ControlTemplate>
-        </Setter.Value>
-      </Setter>
-    </Style>
-    <Style TargetType="{x:Type CheckBox}">
-      <Setter Property="Foreground" Value="{DynamicResource Fg}"/>
-    </Style>
-    <Style TargetType="{x:Type DataGridColumnHeader}">
-      <Setter Property="Background" Value="{DynamicResource PanelBg}"/>
-      <Setter Property="Foreground" Value="{DynamicResource Fg}"/>
-      <Setter Property="BorderBrush" Value="{DynamicResource PanelBorder}"/>
-      <Setter Property="BorderThickness" Value="0,0,1,1"/>
-      <Setter Property="Padding" Value="6,3,6,3"/>
-      <Setter Property="FontWeight" Value="Bold"/>
-    </Style>
-    <Style TargetType="{x:Type DataGridCell}">
-      <Setter Property="Background" Value="Transparent"/>
-      <Setter Property="Foreground" Value="{DynamicResource Fg}"/>
-      <Setter Property="BorderBrush" Value="Transparent"/>
-      <Setter Property="Template">
-        <Setter.Value>
-          <ControlTemplate TargetType="{x:Type DataGridCell}">
-            <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" Padding="4,2,4,2">
-              <ContentPresenter VerticalAlignment="Center"/>
-            </Border>
-          </ControlTemplate>
-        </Setter.Value>
-      </Setter>
-      <Style.Triggers>
-        <Trigger Property="IsSelected" Value="True">
-          <Setter Property="Background" Value="{DynamicResource SelBg}"/>
-          <Setter Property="Foreground" Value="{DynamicResource SelFg}"/>
-        </Trigger>
-      </Style.Triggers>
-    </Style>
-'@
 
     [string]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -1341,57 +1443,9 @@ $columnDefs
     ## Show on a dedicated STA runspace so it works whatever apartment the script was started in (a plain .NET
     ## thread has no PowerShell runspace, so the scriptblock is run via a PowerShell instance on an STA runspace).
     [string]$uiScript = @'
-param( $xaml , $headerText , $rootNodes , $themeXaml , $iconBase64 )
+param( $xaml , $headerText , $rootNodes , $themeXaml , $iconBase64 , $themeCode )
 Add-Type -AssemblyName PresentationFramework , PresentationCore , WindowsBase , System.Xaml
-
-## The dark mode choice is remembered between runs under HKCU so the window opens in the last-used theme
-$script:darkModeRegPath = 'HKCU:\Software\guyleech\process durations'
-function Get-DarkModePreference
-{
-    try
-    {
-        $value = Get-ItemProperty -Path $script:darkModeRegPath -Name 'DarkMode' -ErrorAction Stop
-        [bool][int]$value.DarkMode
-    }
-    catch { $false }
-}
-function Set-DarkModePreference( [bool]$dark )
-{
-    try
-    {
-        if( -not ( Test-Path -Path $script:darkModeRegPath ) )
-        {
-            $null = New-Item -Path $script:darkModeRegPath -Force
-        }
-        Set-ItemProperty -Path $script:darkModeRegPath -Name 'DarkMode' -Value ([int][bool]$dark) -Type DWord
-    }
-    catch {}
-}
-
-## Current theme for the window and any details dialogs it opens. The windows reference their colours via DynamicResource
-## keys (WinBg, Fg, ...) and this function supplies the actual brushes from code, so toggling the theme recolours live.
-$script:darkMode = Get-DarkModePreference
-function Set-WindowTheme( $win , [bool]$dark )
-{
-    $colours = if( $dark )
-    {
-        @{ WinBg = '#1E1E1E' ; PanelBg = '#2D2D30' ; FilterBg = '#252526' ; Fg = '#E6E6E6' ; PanelBorder = '#3F3F46' ;
-           SelBg = '#094771' ; SelFg = '#FFFFFF' ; TrackBg = '#3A3A3D' ; ArrowFill = '#CCCCCC' ; TextBoxBg = '#333337' ;
-           GridLine = '#3F3F46' ; AltRowBg = '#262628' ; ButtonBg = '#3A3A3D' ; ButtonHoverBg = '#4A4A4F' ; InvalidBg = '#5A1D1D' }
-    }
-    else
-    {
-        @{ WinBg = '#FFFFFF' ; PanelBg = '#F0F0F0' ; FilterBg = '#FAFAFA' ; Fg = '#000000' ; PanelBorder = '#CCCCCC' ;
-           SelBg = '#CCE8FF' ; SelFg = '#000000' ; TrackBg = '#EEEEEE' ; ArrowFill = '#555555' ; TextBoxBg = '#FFFFFF' ;
-           GridLine = '#DDDDDD' ; AltRowBg = '#F7F7F7' ; ButtonBg = '#F5F5F5' ; ButtonHoverBg = '#E5F1FB' ; InvalidBg = '#FFE4E1' }
-    }
-    ForEach( $key in $colours.Keys )
-    {
-        $brush = [System.Windows.Media.SolidColorBrush]::new( [System.Windows.Media.ColorConverter]::ConvertFromString( $colours[ $key ] ) )
-        $brush.Freeze()
-        $win.Resources[ $key ] = $brush
-    }
-}
+. ([scriptblock]::Create( $themeCode ))   ## dark mode preference and Set-WindowTheme, shared with the options window
 
 ## Buy Me A Coffee icon (base64 JPEG) and a helper to turn it into a frozen image source for the WPF button
 [string]$buyMeACoffee = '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'
@@ -2219,7 +2273,7 @@ $darkToggle.add_Click( {
     {
         $powershell = [powershell]::Create()
         $powershell.Runspace = $runspace
-        [void]$powershell.AddScript( $uiScript ).AddArgument( $xaml ).AddArgument( $headerText ).AddArgument( $rootNodes ).AddArgument( $themeXaml ).AddArgument( $scriptIconBase64 )
+        [void]$powershell.AddScript( $uiScript ).AddArgument( $xaml ).AddArgument( $headerText ).AddArgument( $rootNodes ).AddArgument( $themeXaml ).AddArgument( $scriptIconBase64 ).AddArgument( $themeCode )
         [void]$powershell.Invoke()
         if( $powershell.Streams.Error.Count )
         {
@@ -2309,7 +2363,95 @@ function Show-LauncherWindow
     [string]$launcherXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Get Process Durations" Width="700" Height="900" MinWidth="560" MinHeight="520" WindowStartupLocation="CenterScreen">
+        Title="Get Process Durations" Width="700" Height="900" MinWidth="560" MinHeight="520" WindowStartupLocation="CenterScreen"
+        Background="{DynamicResource WinBg}" TextElement.Foreground="{DynamicResource Fg}">
+  <Window.Resources>
+    <!-- THEME STYLES - the styles shared with the tree window are put here in code -->
+    <Style TargetType="{x:Type RadioButton}">
+      <Setter Property="Foreground" Value="{DynamicResource Fg}"/>
+    </Style>
+    <Style TargetType="{x:Type GroupBox}">
+      <Setter Property="Foreground" Value="{DynamicResource Fg}"/>
+      <Setter Property="BorderBrush" Value="{DynamicResource PanelBorder}"/>
+    </Style>
+    <!-- the default combo box and date picker templates ignore Background so are replaced, or restyled, so they can be dark -->
+    <Style TargetType="{x:Type ComboBox}">
+      <Setter Property="Foreground" Value="{DynamicResource Fg}"/>
+      <Setter Property="Background" Value="{DynamicResource TextBoxBg}"/>
+      <Setter Property="BorderBrush" Value="{DynamicResource PanelBorder}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="{x:Type ComboBox}">
+            <Grid>
+              <ToggleButton Focusable="False" ClickMode="Press" IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+                <ToggleButton.Template>
+                  <ControlTemplate TargetType="{x:Type ToggleButton}">
+                    <Border x:Name="Bd" Background="{Binding Background, RelativeSource={RelativeSource AncestorType={x:Type ComboBox}}}" BorderBrush="{Binding BorderBrush, RelativeSource={RelativeSource AncestorType={x:Type ComboBox}}}" BorderThickness="1" CornerRadius="2">
+                      <Path HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,7,0" Data="M 0 0 L 4 4 L 8 0 Z" Fill="{DynamicResource ArrowFill}"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                      <Trigger Property="IsMouseOver" Value="True">
+                        <Setter TargetName="Bd" Property="Background" Value="{DynamicResource ButtonHoverBg}"/>
+                      </Trigger>
+                    </ControlTemplate.Triggers>
+                  </ControlTemplate>
+                </ToggleButton.Template>
+              </ToggleButton>
+              <ContentPresenter IsHitTestVisible="False" Margin="6,2,22,2" VerticalAlignment="Center" Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"/>
+              <Popup IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom" AllowsTransparency="True" Focusable="False">
+                <Border Background="{DynamicResource PanelBg}" BorderBrush="{DynamicResource PanelBorder}" BorderThickness="1" MinWidth="{TemplateBinding ActualWidth}" MaxHeight="{TemplateBinding MaxDropDownHeight}">
+                  <ScrollViewer>
+                    <ItemsPresenter/>
+                  </ScrollViewer>
+                </Border>
+              </Popup>
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="{x:Type ComboBoxItem}">
+      <Setter Property="Foreground" Value="{DynamicResource Fg}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="{x:Type ComboBoxItem}">
+            <Border x:Name="Bd" Background="Transparent" Padding="6,2">
+              <ContentPresenter/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsSelected" Value="True">
+                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource SelBg}"/>
+                <Setter Property="Foreground" Value="{DynamicResource SelFg}"/>
+              </Trigger>
+              <Trigger Property="IsHighlighted" Value="True">
+                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource ButtonHoverBg}"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="{x:Type DatePicker}">
+      <Setter Property="Foreground" Value="{DynamicResource Fg}"/>
+      <Setter Property="Background" Value="{DynamicResource TextBoxBg}"/>
+      <Setter Property="BorderBrush" Value="{DynamicResource PanelBorder}"/>
+    </Style>
+    <!-- the text box inside a date picker is white whatever the date picker's background is -->
+    <Style TargetType="{x:Type DatePickerTextBox}">
+      <Setter Property="Foreground" Value="{DynamicResource Fg}"/>
+      <Setter Property="Background" Value="{DynamicResource TextBoxBg}"/>
+      <Setter Property="CaretBrush" Value="{DynamicResource Fg}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="{x:Type DatePickerTextBox}">
+            <Border Background="{TemplateBinding Background}">
+              <ScrollViewer x:Name="PART_ContentHost" Margin="2,0" VerticalAlignment="Center"/>
+            </Border>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </Window.Resources>
   <DockPanel Margin="10">
     <TextBlock DockPanel.Dock="Top" Text="Choose what to show, then click Run." FontWeight="Bold" Margin="0,0,0,8"/>
     <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,0" LastChildFill="False">
@@ -2317,6 +2459,8 @@ function Show-LauncherWindow
         <Viewbox Stretch="Uniform"><Image x:Name="CoffeeImage" Stretch="Fill"/></Viewbox>
       </Button>
       <Button x:Name="LoginsButton" DockPanel.Dock="Left" Content="Logins..." Height="30" Padding="10,2" Margin="12,0,0,0" ToolTip="List interactive logon sessions and run against a chosen logon"/>
+      <Button x:Name="CredentialButton" DockPanel.Dock="Left" Content="Credential..." Height="30" MaxWidth="170" Padding="10,2" Margin="8,0,0,0" ToolTip="Set a credential for reading the event logs and for remote sessions, and whether remote sessions use SSL"/>
+      <Button x:Name="DarkModeButton" DockPanel.Dock="Left" Height="30" Padding="10,2" Margin="8,0,0,0" ToolTip="Switch between dark and light mode, which the process tree window also uses"/>
       <Button x:Name="CancelButton" DockPanel.Dock="Right" Content="Cancel" Width="90" Height="30" Margin="8,0,0,0" IsCancel="True"/>
       <Button x:Name="RunButton" DockPanel.Dock="Right" Content="Run" Width="120" Height="30" IsDefault="True"/>
     </DockPanel>
@@ -2430,8 +2574,9 @@ function Show-LauncherWindow
 '@
 
     [string]$launcherScript = @'
-param( $xaml , $coffeeBase64 , $lsaDefinitions , $iconBase64 )
+param( $xaml , $coffeeBase64 , $lsaDefinitions , $iconBase64 , $themeXaml , $themeCode )
 Add-Type -AssemblyName PresentationFramework , PresentationCore , WindowsBase , System.Xaml
+. ([scriptblock]::Create( $themeCode ))   ## dark mode preference and Set-WindowTheme, shared with the process tree window
 
 function Convert-Base64ToImageSource( $base64 )
 {
@@ -2595,7 +2740,11 @@ function Show-LogonSessionsWindow( $owner )
     $logonXaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Logon sessions" Height="520" Width="920" WindowStartupLocation="CenterOwner">
+        Title="Logon sessions" Height="520" Width="920" WindowStartupLocation="CenterOwner"
+        Background="{DynamicResource WinBg}" TextElement.Foreground="{DynamicResource Fg}">
+  <Window.Resources>
+$themeXaml
+  </Window.Resources>
   <DockPanel Margin="8">
     <TextBlock DockPanel.Dock="Top" FontWeight="Bold" Margin="0,0,0,6" TextWrapping="Wrap"
        Text="Interactive logon sessions (most recent first). Pick a logon, set how many seconds before and after it to search, then Run."/>
@@ -2609,7 +2758,9 @@ function Show-LogonSessionsWindow( $owner )
     </StackPanel>
     <DataGrid x:Name="LogonGrid" IsReadOnly="True" AutoGenerateColumns="False" HeadersVisibility="Column"
               CanUserAddRows="False" SelectionMode="Single" GridLinesVisibility="Horizontal"
-              FontFamily="Consolas" VerticalScrollBarVisibility="Auto">
+              FontFamily="Consolas" VerticalScrollBarVisibility="Auto"
+              Background="{DynamicResource WinBg}" RowBackground="{DynamicResource WinBg}" AlternatingRowBackground="{DynamicResource AltRowBg}"
+              BorderBrush="{DynamicResource PanelBorder}" HorizontalGridLinesBrush="{DynamicResource GridLine}">
       <DataGrid.Columns>
         <DataGridTextColumn Header="Logon Time"   Binding="{Binding Display_Time}"    Width="150"/>
         <DataGridTextColumn Header="User"         Binding="{Binding Display_User}"    Width="210"/>
@@ -2626,6 +2777,7 @@ function Show-LogonSessionsWindow( $owner )
     $logonWindow = [System.Windows.Markup.XamlReader]::Parse( $logonXaml )
     if( $iconBase64 ) { $ico = Convert-Base64ToImageSource -base64 $iconBase64 ; if( $ico ) { $logonWindow.Icon = $ico } ; Set-TaskbarIcon -win $logonWindow -base64 $iconBase64 }
     $logonWindow.Owner = $owner
+    Set-WindowTheme -win $logonWindow -dark $script:darkMode   ## follows the options window's current theme
     $logonGrid = $logonWindow.FindName( 'LogonGrid' )
     $logonGrid.ItemsSource = $rows
 
@@ -2670,8 +2822,144 @@ function Show-LogonSessionsWindow( $owner )
     if( $logonWindow.Tag -is [System.Collections.IDictionary] ) { $logonWindow.Tag } else { $null }
 }
 
-$window = [System.Windows.Markup.XamlReader]::Parse( $xaml )
+## Prompt for the credential used to read event logs and for the remote sessions, plus whether those sessions use SSL and skip certificate checks.
+## $current and the result are hashtables of { Credential ; UseSSL ; SkipCertificateChecks }. Returns 'clear' if Clear was pressed, or $null if cancelled.
+## Done in WPF rather than Get-Credential as this runspace has no host to prompt with, and so it follows the theme.
+function Show-CredentialWindow( $owner , [hashtable]$current )
+{
+    $credentialXaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Event log credential" Width="420" SizeToContent="Height" ResizeMode="NoResize" WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False" Background="{DynamicResource WinBg}" TextElement.Foreground="{DynamicResource Fg}">
+  <Window.Resources>
+$themeXaml
+  </Window.Resources>
+  <Grid Margin="12">
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="Auto"/>
+      <ColumnDefinition Width="*"/>
+    </Grid.ColumnDefinitions>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <TextBlock Grid.ColumnSpan="2" TextWrapping="Wrap" Margin="0,0,0,10"
+       Text="Credential passed to Get-WinEvent to read the event logs and used for the remote sessions to other computers. Clear removes these settings so the current user is used."/>
+    <TextBlock Grid.Row="1" Text="User name" VerticalAlignment="Center" Margin="0,0,10,6"/>
+    <TextBox x:Name="TxtCredUser" Grid.Row="1" Grid.Column="1" Margin="0,0,0,6" ToolTip="domain\user or user@domain. Leave blank to use the current user with the options below"/>
+    <TextBlock Grid.Row="2" Text="Password" VerticalAlignment="Center" Margin="0,0,10,0"/>
+    <PasswordBox x:Name="PwdCred" Grid.Row="2" Grid.Column="1"/>
+    <StackPanel Grid.Row="3" Grid.Column="1" Orientation="Horizontal" Margin="0,10,0,0">
+      <CheckBox x:Name="ChkUseSSL" Content="Use SSL" VerticalAlignment="Center"
+                ToolTip="Remote PowerShell and CIM sessions use WinRM over HTTPS (port 5986) - passed to New-PSSession as -UseSSL. Get-WinEvent is not affected"/>
+      <CheckBox x:Name="ChkSkipCertChecks" Content="Skip certificate checks" Margin="16,0,0,0" VerticalAlignment="Center" IsEnabled="False"
+                ToolTip="Do not check the certificate's issuer, name or revocation - passed to New-PSSession via New-PSSessionOption -SkipCACheck -SkipCNCheck -SkipRevocationCheck"/>
+    </StackPanel>
+    <StackPanel Grid.Row="4" Grid.ColumnSpan="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
+      <Button x:Name="CredOkButton" Content="OK" Width="80" Height="28" IsDefault="True"/>
+      <Button x:Name="CredClearButton" Content="Clear" Width="80" Height="28" Margin="8,0,0,0"/>
+      <Button x:Name="CredCancelButton" Content="Cancel" Width="80" Height="28" Margin="8,0,0,0" IsCancel="True"/>
+    </StackPanel>
+  </Grid>
+</Window>
+"@
+    $credentialWindow = [System.Windows.Markup.XamlReader]::Parse( $credentialXaml )
+    $credentialWindow.Owner = $owner
+    if( $owner.Icon ) { $credentialWindow.Icon = $owner.Icon }
+    Set-WindowTheme -win $credentialWindow -dark $script:darkMode
+
+    $userBox       = $credentialWindow.FindName( 'TxtCredUser' )
+    $passwordBox   = $credentialWindow.FindName( 'PwdCred' )
+    $useSSLBox     = $credentialWindow.FindName( 'ChkUseSSL' )
+    $skipChecksBox = $credentialWindow.FindName( 'ChkSkipCertChecks' )
+    ## skipping certificate checks only means anything over SSL
+    $useSSLBox.add_Checked(   { $skipChecksBox.IsEnabled = $true } )
+    $useSSLBox.add_Unchecked( { $skipChecksBox.IsEnabled = $false ; $skipChecksBox.IsChecked = $false } )
+    if( $current )
+    {
+        if( $current.Credential ) { $userBox.Text = $current.Credential.UserName }
+        $useSSLBox.IsChecked     = [bool]$current.UseSSL
+        $skipChecksBox.IsChecked = [bool]$current.SkipCertificateChecks
+    }
+
+    $credentialWindow.FindName( 'CredOkButton' ).add_Click( {
+        [string]$user = $userBox.Text.Trim()
+        if( -Not $user -and -Not $useSSLBox.IsChecked )
+        {
+            [void][System.Windows.MessageBox]::Show( $credentialWindow , 'Enter a user name or tick Use SSL, or press Clear to use the current user.' , 'Event log credential' , 'OK' , 'Warning' )
+            $userBox.Focus()
+            return
+        }
+        $credentialWindow.Tag = @{
+            Credential            = $(if( $user ) { New-Object -TypeName System.Management.Automation.PSCredential -ArgumentList $user , $passwordBox.SecurePassword })
+            UseSSL                = [bool]$useSSLBox.IsChecked
+            SkipCertificateChecks = [bool]( $useSSLBox.IsChecked -and $skipChecksBox.IsChecked )
+        }
+        $credentialWindow.DialogResult = $true
+    } )
+    $credentialWindow.FindName( 'CredClearButton' ).add_Click( {
+        $credentialWindow.Tag = 'clear'
+        $credentialWindow.DialogResult = $true
+    } )
+    $credentialWindow.add_ContentRendered( { if( $userBox.Text ) { $passwordBox.Focus() } else { $userBox.Focus() } } )
+
+    if( $credentialWindow.ShowDialog() ) { $credentialWindow.Tag } else { $null }
+}
+
+## put the Credential dialog's choices into the parameters the script is re-run with
+function Add-RemoteOptions( [hashtable]$parameters )
+{
+    if( $script:remoteOptions )
+    {
+        if( $script:remoteOptions.Credential )            { $parameters.credential = $script:remoteOptions.Credential }
+        if( $script:remoteOptions.UseSSL )                { $parameters.useSSL = $true }
+        if( $script:remoteOptions.SkipCertificateChecks ) { $parameters.skipCertificateChecks = $true }
+    }
+}
+
+$window = [System.Windows.Markup.XamlReader]::Parse( $xaml.Replace( '<!-- THEME STYLES - the styles shared with the tree window are put here in code -->' , $themeXaml ) )
 if( $iconBase64 ) { $ico = Convert-Base64ToImageSource -base64 $iconBase64 ; if( $ico ) { $window.Icon = $ico } ; Set-TaskbarIcon -win $window -base64 $iconBase64 }   ## bubbling test tube icon in the taskbar
+
+## Dark mode - same setting, and registry value, as the process tree window. The button says which mode it switches to
+Set-WindowTheme -win $window -dark $script:darkMode
+$darkModeButton = $window.FindName( 'DarkModeButton' )
+$darkModeButton.Content = $(if( $script:darkMode ) { 'Light mode' } else { 'Dark mode' })
+$darkModeButton.add_Click( {
+    param( $s , $e )
+    $script:darkMode = -Not $script:darkMode
+    Set-WindowTheme -win $window -dark $script:darkMode
+    Set-DarkModePreference -dark $script:darkMode   ## remember the choice for next time, and for the tree window
+    $s.Content = $(if( $script:darkMode ) { 'Light mode' } else { 'Dark mode' })
+} )
+
+## Credential for Get-WinEvent and the remote sessions, and whether those use SSL / skip certificate checks - when set, the button
+## shows them and they are returned as -credential, -useSSL and -skipCertificateChecks
+$script:remoteOptions = $null
+$window.FindName( 'CredentialButton' ).add_Click( {
+    param( $s , $e )
+    $chosen = Show-CredentialWindow -owner $window -current $script:remoteOptions
+    if( $null -eq $chosen ) { return }   ## cancelled so leave as it was
+    if( $chosen -is [hashtable] )
+    {
+        $script:remoteOptions = $chosen
+        [string]$who = $(if( $chosen.Credential ) { $chosen.Credential.UserName } else { 'current user' })
+        [string]$how = $(if( $chosen.SkipCertificateChecks ) { ' (SSL, no cert checks)' } elseif( $chosen.UseSSL ) { ' (SSL)' })
+        $s.Content    = New-Object -TypeName System.Windows.Controls.TextBlock -Property @{ Text = "Credential: $who$how" ; TextTrimming = 'CharacterEllipsis' }   ## a long name is trimmed rather than squashing the Run button
+        $s.FontWeight = [System.Windows.FontWeights]::Bold
+        $s.ToolTip    = "Get-WinEvent and the remote sessions will run as $who$how. Click to change or clear it"
+    }
+    else   ## cleared
+    {
+        $script:remoteOptions = $null
+        $s.Content    = 'Credential...'
+        $s.FontWeight = [System.Windows.FontWeights]::Normal
+        $s.ToolTip    = 'Set a credential for reading the event logs and for remote sessions, and whether remote sessions use SSL'
+    }
+} )
 
 ## sensible defaults that depend on "now" (set in code so the XAML can stay static)
 $window.FindName( 'DpStart' ).SelectedDate = ( Get-Date ).Date
@@ -2701,6 +2989,7 @@ $window.FindName( 'LoginsButton' ).add_Click( {
     elseif( $window.FindName( 'RbSummary' ).IsChecked )  { $r.summary = $true }
     elseif( $window.FindName( 'RbGrid' ).IsChecked )     { }
     else                                                 { $r.treeWindow = $true }
+    Add-RemoteOptions -parameters $r
 
     $window.Tag = $r
     $window.DialogResult = $true
@@ -2834,6 +3123,7 @@ $window.FindName( 'RunButton' ).add_Click( {
     if( $window.FindName( 'ChkLogonTimes' ).IsChecked )      { $r.logonTimes = $true }
     if( $window.FindName( 'ChkBootTimes' ).IsChecked )       { $r.bootTimes = $true }
     if( $window.FindName( 'ChkNoGridview' ).IsChecked )      { $r.nogridview = $true }
+    Add-RemoteOptions -parameters $r
 
     $window.Tag = $r
     $window.DialogResult = $true
@@ -2853,7 +3143,7 @@ if( $window.Tag -is [System.Collections.IDictionary] ) { $window.Tag }
     {
         $launcherPowershell = [powershell]::Create()
         $launcherPowershell.Runspace = $launcherRunspace
-        [void]$launcherPowershell.AddScript( $launcherScript ).AddArgument( $launcherXaml ).AddArgument( $launcherCoffee ).AddArgument( $LSADefinitions ).AddArgument( $scriptIconBase64 )
+        [void]$launcherPowershell.AddScript( $launcherScript ).AddArgument( $launcherXaml ).AddArgument( $launcherCoffee ).AddArgument( $LSADefinitions ).AddArgument( $scriptIconBase64 ).AddArgument( $themeXaml ).AddArgument( $themeCode )
         $output = $launcherPowershell.Invoke()
         ForEach( $item in $output ) { if( $item -is [System.Collections.IDictionary] ) { $result = $item } }
         if( $launcherPowershell.Streams.Error.Count )
@@ -3031,6 +3321,127 @@ function Select-ClixmlEvents
     $results
 }
 
+## -credential is splatted into Get-WinEvent and used to create the remote sessions below. It is not put in $remoteParam as that
+## is also what says a computer is remote, and Get-CimInstance -ComputerName has no -Credential
+[hashtable]$credentialParam = @{}
+if( $credential )
+{
+    $credentialParam.Add( 'Credential' , $credential )
+}
+
+## One PowerShell session and one CIM session per remote computer, created when first needed and closed once all computers
+## have been processed, so that the file info, process and CIM queries reuse one connection, authenticated with -credential
+## if given, rather than connecting again for every call (Get-FileInfo makes up to 3 per new executable)
+[hashtable]$remoteSessions = @{}
+
+## -useSSL and -skipCertificateChecks for the remote sessions (WinRM). Not for Get-WinEvent, which uses RPC rather than WinRM.
+## These parameters also go to Invoke-Command if the session can't be created, as it takes the same ones
+[hashtable]$psSessionParam = @{} + $credentialParam
+[hashtable]$cimSessionParam = @{} + $credentialParam
+[hashtable]$cimOptionParam = @{}
+if( $useSSL )
+{
+    $psSessionParam.Add( 'UseSSL' , $true )
+    $cimOptionParam.Add( 'UseSsl' , $true )
+}
+if( $skipCertificateChecks )
+{
+    if( -Not $useSSL )
+    {
+        Write-Warning '-skipCertificateChecks only has an effect with -useSSL'
+    }
+    $psSessionParam.Add( 'SessionOption' , ( New-PSSessionOption -SkipCACheck -SkipCNCheck -SkipRevocationCheck ) )
+    $cimOptionParam += @{ SkipCACheck = $true ; SkipCNCheck = $true ; SkipRevocationCheck = $true }
+}
+if( $cimOptionParam.Count )
+{
+    $cimSessionParam.Add( 'SessionOption' , ( New-CimSessionOption @cimOptionParam ) )
+}
+
+Function Get-RemoteSessionEntry( [string]$computer )
+{
+    if( -Not ( $entry = $remoteSessions[ $computer ] ) )
+    {
+        $entry = @{ PSSession = $null ; PSSessionFailed = $false ; CimSession = $null ; CimSessionFailed = $false }
+        $remoteSessions.Add( $computer , $entry )
+    }
+    $entry
+}
+
+## Parameters to splat into Invoke-Command for a remote computer - the computer's session, or if that can't be created, the computer name and credential
+Function Get-RemoteInvokeParameters( [string]$computer )
+{
+    $entry = Get-RemoteSessionEntry -computer $computer
+    if( $entry.PSSession -and $entry.PSSession.State -ne 'Opened' )   ## e.g. broken by a network glitch so try a new one
+    {
+        Remove-PSSession -Session $entry.PSSession -ErrorAction SilentlyContinue
+        $entry.PSSession = $null
+    }
+    if( -Not $entry.PSSession -and -Not $entry.PSSessionFailed )
+    {
+        try
+        {
+            $entry.PSSession = New-PSSession -ComputerName $computer -ErrorAction Stop @psSessionParam
+            Write-Verbose "Created remote session to $computer"
+        }
+        catch
+        {
+            $entry.PSSessionFailed = $true   ## only warn once per computer
+            Write-Warning "Failed to create a remote session to $computer so commands will connect separately : $_"
+        }
+    }
+    if( $entry.PSSession )
+    {
+        @{ Session = $entry.PSSession }
+    }
+    else
+    {
+        @{ ComputerName = $computer } + $psSessionParam
+    }
+}
+
+## Parameters to splat into Get-CimInstance - nothing for the local computer, else the computer's CIM session, or its name if that can't be created
+Function Get-RemoteCimParameters( [hashtable]$remoteParam )
+{
+    if( -Not $remoteParam.Count )
+    {
+        return @{}
+    }
+    [string]$computer = $remoteParam[ 'ComputerName' ]
+    $entry = Get-RemoteSessionEntry -computer $computer
+    if( -Not $entry.CimSession -and -Not $entry.CimSessionFailed )
+    {
+        try
+        {
+            $entry.CimSession = New-CimSession -ComputerName $computer -ErrorAction Stop @cimSessionParam
+            Write-Verbose "Created CIM session to $computer"
+        }
+        catch
+        {
+            $entry.CimSessionFailed = $true
+            Write-Warning "Failed to create a CIM session to $computer so CIM queries will connect separately$(if( $cimSessionParam.Count ) { ' without -credential / -useSSL' }) : $_"
+        }
+    }
+    if( $entry.CimSession )
+    {
+        @{ CimSession = $entry.CimSession }
+    }
+    else
+    {
+        @{ ComputerName = $computer }
+    }
+}
+
+Function Remove-RemoteSessions
+{
+    ForEach( $entry in $remoteSessions.Values )
+    {
+        if( $entry.PSSession )  { Remove-PSSession -Session $entry.PSSession -ErrorAction SilentlyContinue }
+        if( $entry.CimSession ) { Remove-CimSession -CimSession $entry.CimSession -ErrorAction SilentlyContinue }
+    }
+    $remoteSessions.Clear()
+}
+
 <#
 .SYNOPSIS
     Single point for getting process events: reads from the imported clixml when -eventClixml was used, otherwise queries the event log via Get-WinEvent
@@ -3064,6 +3475,10 @@ function Get-ProcessEvents
         }
         if( $Oldest )          { $params[ 'Oldest' ] = $true }
         if( $MaxEvents -gt 0 ) { $params[ 'MaxEvents' ] = $MaxEvents }
+        ForEach( $credentialEntry in $script:credentialParam.GetEnumerator() )
+        {
+            $params[ $credentialEntry.Key ] = $credentialEntry.Value
+        }
 
         $localEventError = $null
         Get-WinEvent @params -ErrorVariable 'localEventError'
@@ -3404,6 +3819,8 @@ if( $PSBoundParameters[ 'eventClixml' ] )
     }
 }
 
+try   ## the loop body is not indented for this so that it stays as it was
+{
 [array]$processes = @( ForEach( $computer in $computers )
 {
     if( $computer -eq '.' )
@@ -3442,7 +3859,7 @@ if( $PSBoundParameters[ 'eventClixml' ] )
         {
             $crashParameters.Add( 'EndTime' , $startEventFilter.EndTime )
         }
-        $processCrashes = @( Get-WinEvent -FilterHashtable $crashParameters -ErrorAction SilentlyContinue | Where-Object { -Not $_.processNames -or -Not $_.processNames.Count -or [system.io.path]::GetFileNameWithoutExtension( $_.Properties[5].Value ) -in $processNames } )
+        $processCrashes = @( Get-WinEvent @credentialParam -FilterHashtable $crashParameters -ErrorAction SilentlyContinue | Where-Object { -Not $_.processNames -or -Not $_.processNames.Count -or [system.io.path]::GetFileNameWithoutExtension( $_.Properties[5].Value ) -in $processNames } )
 
         Write-Verbose "Got $($processCrashes.Count) process crashes on $computer"
     }
@@ -3480,9 +3897,10 @@ if( $PSBoundParameters[ 'eventClixml' ] )
     [hashtable]$logons = @{}
     if( $logonTimes -or $listSessions )
     {
-        [array]$loggedOnUsers = @( Get-CimInstance @remoteParam -Classname win32_loggedonuser )
+        [hashtable]$cimParam = Get-RemoteCimParameters -remoteParam $remoteParam   ## the computer's CIM session if remote
+        [array]$loggedOnUsers = @( Get-CimInstance @cimParam -Classname win32_loggedonuser )
         ## get logons so we can cross reference to the id of the logon
-        Get-CimInstance @remoteParam -Classname win32_logonsession -Filter "LogonType='10' or LogonType='12' or LogonType='2' or LogonType='11'" | ForEach-Object `
+        Get-CimInstance @cimParam -Classname win32_logonsession -Filter "LogonType='10' or LogonType='12' or LogonType='2' or LogonType='11'" | ForEach-Object `
         {
             $session = $_
             [array]$users = @( $loggedOnUsers.Where( { $_.Dependent -match "`"$($session.LogonId)`"" } ) | . { Process `
@@ -3607,7 +4025,8 @@ if( $PSBoundParameters[ 'eventClixml' ] )
         }
         elseif( $remoteParam.Count )
         {
-            $processes = @( Invoke-Command @remoteParam -ScriptBlock { Get-Process -IncludeUserName } )
+            [hashtable]$invokeParam = Get-RemoteInvokeParameters -computer $computer   ## the computer's remote session
+            $processes = @( Invoke-Command @invokeParam -ScriptBlock { Get-Process -IncludeUserName } )
         }
         else
         {
@@ -3620,7 +4039,8 @@ if( $PSBoundParameters[ 'eventClixml' ] )
         if( $null -eq $script:clixmlEvents -and ( $earliestEventHere -and ( $earliestEventHere.MachineName -eq $computer -or ( $earliestEventHere.MachineName -split '\.' )[0] -eq $computer ) ) )
         {
             ## get the boot time so we can add a column relative to it and also check a process start is after latest boot otherwise LSASS won't have login details for it
-            $bootTime = Get-CimInstance @remoteParam -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue | Select-Object -ExpandProperty LastBootupTime
+            [hashtable]$cimParam = Get-RemoteCimParameters -remoteParam $remoteParam
+            $bootTime = Get-CimInstance @cimParam -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue | Select-Object -ExpandProperty LastBootupTime
     
             ForEach( $process in $processes )
             {
@@ -3720,7 +4140,8 @@ if( $PSBoundParameters[ 'eventClixml' ] )
                         {
                             if( $systemAccountRetries -gt 0 )
                             {
-                                Get-CimInstance @remoteParam -ClassName win32_SystemAccount | ForEach-Object `
+                                [hashtable]$cimParam = Get-RemoteCimParameters -remoteParam $remoteParam
+                                Get-CimInstance @cimParam -ClassName win32_SystemAccount | ForEach-Object `
                                 {
                                     $systemAccounts.Add( $_.SID , $_.Name )
                                 }
@@ -3997,7 +4418,7 @@ if( $PSBoundParameters[ 'eventClixml' ] )
         }
         if( $eventError )
         {
-            $oldestEvent = Get-WinEvent @remoteParam -LogName $startEventFilter[ 'Logname' ] -Oldest -ErrorAction SilentlyContinue | Select-Object -First 1
+            $oldestEvent = Get-WinEvent @remoteParam @credentialParam -LogName $startEventFilter[ 'Logname' ] -Oldest -ErrorAction SilentlyContinue | Select-Object -First 1
             Write-Warning "Failed to get any events with ids $($startEventFilter[ 'Id' ] -join ',') from $($startEventFilter[ 'Logname' ]) event log on $computer between $(Get-Date -Date $startEventFilter[ 'StartTime' ] -Format G) and $(Get-Date -Date $startEventFilter[ 'EndTime' ] -Format G), oldest event is $(Get-Date -Date $oldestEvent.TimeCreated -Format G)"
 
             ## Look to see if there's an error otherwise check if required auditing is enabled
@@ -4019,6 +4440,11 @@ if( $PSBoundParameters[ 'eventClixml' ] )
         }
     }
 })
+}
+finally
+{
+    Remove-RemoteSessions   ## close the per-computer remote and CIM sessions, even if stopped with Ctrl+C
+}
 
 [string]$status = $null
 if( $PSBoundParameters[ 'username' ] )
